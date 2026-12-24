@@ -31,7 +31,8 @@ vars = { CORS_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000" }
 # Beta environment
 [env.beta]
 name = "memento-api-beta"
-vars = { CORS_ALLOWED_ORIGINS = "https://beta.memento.oddlab.cc,http://localhost:3000" }
+# 第二個是 Vercel 上 feat/event-themes 分支的預覽版
+vars = { CORS_ALLOWED_ORIGINS = "https://beta.memento.oddlab.cc,https://memento-frontend-git-feat-event-themes-enohuang3108s-projects.vercel.app,http://localhost:3000" }
 routes = [{ pattern = "beta.memento-api.oddlab.cc", custom_domain = true }]
 
 # KV Namespaces for beta
