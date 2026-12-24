@@ -23,6 +23,7 @@ import {
   type RateLimitState,
 } from '../utils/rateLimiter'
 import { DEFAULT_THEME, isValidTheme } from '../utils/theme'
+import { reserveUpload, type DailyUploads, type UploadUsage } from '../utils/uploadQuota'
 import { generateULID } from '../utils/ulid'
 import {
   validateDanmakuContent,
@@ -54,6 +55,7 @@ const STORAGE_KEYS = [
   'expiresAt',
   'theme',
   'hostToken',
+  'uploadDay',
 ]
 
 type Role = 'participant' | 'display'
@@ -81,6 +83,7 @@ export class EventRoom {
   private photosReady = false
   private notifiedAt: Map<string, number> = new Map() // driveFileId -> 收到通知的時間
   private emptyListings = 0
+  private uploads: UploadUsage = { recent: [], day: null }
 
   private connections: Map<WebSocket, Connection> = new Map()
   private sessions: Map<string, Connection> = new Map()
@@ -116,6 +119,8 @@ export class EventRoom {
         return this.handleUpdateEvent(request, folderId)
       case 'DELETE /':
         return this.handleEndEvent(request, folderId)
+      case 'POST /reserve-upload':
+        return this.handleReserveUpload(folderId)
       case 'POST /notify-photo':
         return this.handleNotifyPhoto(request, folderId)
       default:
@@ -229,6 +234,38 @@ export class EventRoom {
     }
 
     return jsonResponse({ success: true, event: this.toPublicEvent(event) })
+  }
+
+  /**
+   * 上傳前先登記。沒過就不碰 Drive
+   */
+  private async handleReserveUpload(folderId: string | null): Promise<Response> {
+    const event = await this.restoreEvent(folderId)
+    if (!event) return eventNotFound()
+    if (event.status !== 'active') {
+      return errorResponse('EVENT_ENDED', '活動已結束，無法再上傳照片', 409)
+    }
+
+    const reservation = reserveUpload(this.uploads, Date.now())
+    if (!reservation.allowed) {
+      return reservation.reason === 'daily'
+        ? errorResponse('EVENT_PHOTO_LIMIT', '這場活動今天的照片已經收滿了', 409)
+        : jsonResponse(
+            {
+              error: 'RATE_LIMIT_EXCEEDED',
+              message: '上傳的人比較多，請稍後再試',
+              retryAfter: reservation.retryAfter,
+            },
+            429
+          )
+    }
+
+    this.uploads = reservation.usage
+    // 存不進去只是重啟後少算幾張，不能因此擋住訪客
+    await this.persist({ uploadDay: this.uploads.day }).catch(error =>
+      console.error('[EventRoom] Failed to persist upload count:', error)
+    )
+    return jsonResponse({ success: true })
   }
 
   /**
@@ -446,7 +483,7 @@ export class EventRoom {
     this.addPhoto(event, {
       id: message.driveFileId,
       activityId: event.id,
-      sessionId,
+      sessionId: 'upload',
       driveFileId: message.driveFileId,
       thumbnailUrl: message.thumbnailUrl,
       fullUrl: message.fullUrl,
@@ -486,7 +523,6 @@ export class EventRoom {
       type: 'danmaku',
       id: generateULID(),
       content: message.content,
-      sessionId,
       timestamp: Date.now(),
     })
   }
@@ -746,6 +782,10 @@ export class EventRoom {
     const theme = stored.get('theme')
 
     this.hostToken = (stored.get('hostToken') as string | undefined) ?? null
+    this.uploads = {
+      recent: [],
+      day: (stored.get('uploadDay') as DailyUploads | undefined) ?? null,
+    }
     this.event = {
       id,
       title: stored.get('title') as string | undefined,

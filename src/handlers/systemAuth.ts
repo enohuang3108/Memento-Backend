@@ -7,6 +7,7 @@
 
 import type { Env } from '../types'
 import { generateHostToken, tokensMatch } from '../utils/hostToken'
+import { getSystemAccessToken } from '../services/systemTokenManager'
 import { escapeHtml } from '../utils/html'
 import {
   exchangeCodeForTokens,
@@ -288,49 +289,19 @@ npx wrangler secret put SYSTEM_GOOGLE_ACCESS_TOKEN
 }
 
 /**
- * Get current system token status (for debugging)
+ * 系統授權現在能不能用
  * GET /admin/token/status
+ *
+ * 任何人都打得開，所以只回能不能用。真的去拿一次 token：
+ * 只看有沒有存過的話，被 Google 撤銷了也會說正常。
  */
 export async function getSystemTokenStatus(env: Env): Promise<Response> {
-  let tokenData: any = null
-
-  // Try to get from KV
-  if (env.SYSTEM_TOKENS) {
-    const storedData = await env.SYSTEM_TOKENS.get('google_drive_tokens')
-    if (storedData) {
-      tokenData = JSON.parse(storedData)
+  const status = await getSystemAccessToken(env).then(
+    () => 'ok',
+    error => {
+      console.error('[systemAuth] System token is not usable:', error)
+      return 'needs_auth'
     }
-  }
-
-  // Try to get from env vars
-  if (!tokenData && env.SYSTEM_GOOGLE_REFRESH_TOKEN) {
-    tokenData = {
-      hasRefreshToken: !!env.SYSTEM_GOOGLE_REFRESH_TOKEN,
-      hasAccessToken: !!env.SYSTEM_GOOGLE_ACCESS_TOKEN,
-      source: 'environment variables'
-    }
-  }
-
-  if (!tokenData) {
-    return new Response(
-      JSON.stringify({
-        authorized: false,
-        message: 'System not authorized. Please visit /admin/auth/google to authorize.'
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    )
-  }
-
-  return new Response(
-    JSON.stringify({
-      authorized: true,
-      hasRefreshToken: !!tokenData.refreshToken || tokenData.hasRefreshToken,
-      expiresAt: tokenData.expiresAt,
-      expiresIn: tokenData.expiresAt ? Math.max(0, tokenData.expiresAt - Date.now()) : null,
-      needsRefresh: tokenData.expiresAt ? tokenData.expiresAt < Date.now() + 5 * 60 * 1000 : null,
-      source: tokenData.source || 'KV storage',
-      updatedAt: tokenData.updatedAt
-    }),
-    { status: 200, headers: { 'Content-Type': 'application/json' } }
   )
+  return Response.json({ status }, { headers: { 'Cache-Control': 'no-store' } })
 }

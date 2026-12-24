@@ -146,7 +146,7 @@ server → client：
 
 - `GET /admin/auth/google` - 用瀏覽器打開，登入系統帳號後更新授權。只接受 `SYSTEM_GOOGLE_EMAIL`（`wrangler.toml`）那個帳號，其他帳號登入不會改到授權
 - `GET /admin/auth/google/callback` - OAuth 回調
-- `GET /admin/token/status` - 檢查 Token 狀態
+- `GET /admin/token/status` - 系統授權能不能用：`{"status":"ok"}` 或 `{"status":"needs_auth"}`（要重新授權）
 
 ### Health Check
 

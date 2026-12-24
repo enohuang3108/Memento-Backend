@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { handleSystemAuthCallback, initiateSystemAuth } from '../handlers/systemAuth'
+import {
+  getSystemTokenStatus,
+  handleSystemAuthCallback,
+  initiateSystemAuth,
+} from '../handlers/systemAuth'
 import type { Env } from '../types'
 
 const ORIGIN = 'https://api.test'
@@ -121,5 +125,28 @@ describe('系統授權', () => {
     const { state, cookie } = await start()
     expect((await callback(state, cookie)).status).toBe(502)
     expect(stored).toBe(CURRENT)
+  })
+})
+
+describe('授權狀態', () => {
+  const status = async (tokens: object | null) => {
+    env.SYSTEM_TOKENS = {
+      get: async () => tokens && JSON.stringify(tokens),
+      put: async () => {},
+    } as any
+    return (await getSystemTokenStatus(env)).text()
+  }
+  const expired = { accessToken: 'old', refreshToken: 'r', expiresAt: 1, updatedAt: 1 }
+
+  it('能用就回 ok，而且不透露到期時間等細節', async () => {
+    expect(await status({ ...expired, expiresAt: Date.now() + 3600_000 })).toBe('{"status":"ok"}')
+    expect(await status({ ...expired, updatedAt: 2 })).toBe('{"status":"ok"}')
+  })
+
+  it('沒授權過、或被 Google 撤銷，都要回 needs_auth', async () => {
+    expect(await status(null)).toBe('{"status":"needs_auth"}')
+    globalThis.fetch = (async () =>
+      Response.json({ error: 'invalid_grant' }, { status: 400 })) as typeof fetch
+    expect(await status({ ...expired, updatedAt: 3 })).toBe('{"status":"needs_auth"}')
   })
 })

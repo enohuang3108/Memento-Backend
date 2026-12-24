@@ -5,7 +5,7 @@
 
 import { uploadToGoogleDriveOAuth } from '../services/googleDriveOAuth'
 import { getSystemAccessToken } from '../services/systemTokenManager'
-import type { Env, Event } from '../types'
+import type { Env } from '../types'
 import { toFolderId } from '../utils/eventId'
 
 interface UploadResponse {
@@ -18,7 +18,12 @@ interface UploadResponse {
 
 /** message 會原樣顯示給訪客 */
 class UploadError extends Error {
-  constructor(message: string, readonly code = 'upload_failed', readonly status = 400) {
+  constructor(
+    message: string,
+    readonly code = 'upload_failed',
+    readonly status = 400,
+    readonly retryAfter?: number
+  ) {
     super(message)
   }
 }
@@ -98,20 +103,19 @@ export async function handlePhotoUpload(request: Request, env: Env): Promise<Res
 
     // DO 可能剛被回收，要帶 driveFolderId 才能重新開起來
     const folderQuery = `driveFolderId=${encodeURIComponent(internalId)}`
-    const eventResponse = await stub.fetch(
-      new Request(`http://internal/?${folderQuery}`, { method: 'GET' })
+    const reservation = await stub.fetch(
+      new Request(`http://internal/reserve-upload?${folderQuery}`, { method: 'POST' })
     )
-
-    if (eventResponse.status === 404) {
-      throw new UploadError('找不到活動', 'EVENT_NOT_FOUND', 404)
+    if (reservation.status >= 500) {
+      throw new Error(`EventRoom returned ${reservation.status}`)
     }
-    if (!eventResponse.ok) {
-      throw new Error(`EventRoom returned ${eventResponse.status}`)
-    }
-
-    const { event } = (await eventResponse.json()) as { event: Event }
-    if (event.status === 'ended') {
-      throw new UploadError('活動已結束，無法再上傳照片', 'EVENT_ENDED', 409)
+    if (!reservation.ok) {
+      const { error, message, retryAfter } = (await reservation.json()) as {
+        error: string
+        message: string
+        retryAfter?: number
+      }
+      throw new UploadError(message, error, reservation.status, retryAfter)
     }
 
     // Get system access token (auto-refreshes if needed)
@@ -160,13 +164,16 @@ export async function handlePhotoUpload(request: Request, env: Env): Promise<Res
     console.error('Upload error:', error)
 
     // 內部錯誤可能帶著 Drive 的原始回應，不能給訪客看
-    const { code, message, status } =
+    const { code, message, status, retryAfter } =
       error instanceof UploadError
         ? error
         : new UploadError('照片上傳失敗，請稍後再試', 'upload_failed', 500)
-    return new Response(JSON.stringify({ error: code, message }), {
+    return new Response(JSON.stringify({ error: code, message, retryAfter }), {
       status,
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(retryAfter ? { 'Retry-After': String(Math.ceil(retryAfter / 1000)) } : {}),
+      },
     })
   }
 }

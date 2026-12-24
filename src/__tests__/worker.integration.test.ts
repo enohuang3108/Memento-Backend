@@ -203,8 +203,15 @@ describe('Worker 端到端', () => {
     })
 
     it('handler 外的例外也回 JSON 並帶 CORS header', async () => {
-      env.SYSTEM_TOKENS = { get: async () => { throw new Error('KV down') } } as any
-      const { status, headers, body } = await call('GET', '/admin/token/status')
+      env.EVENT_ROOM = { idFromName: () => { throw new Error('binding down') } } as any
+      const response = await worker.fetch(
+        new Request(`http://api.test/events/${PUBLIC_ID}/ws`, {
+          headers: { Origin: ORIGIN, Upgrade: 'websocket' },
+        }),
+        env
+      )
+      const { status, headers } = response
+      const body = await response.json() as any
       expect([status, body.error]).toEqual([500, 'INTERNAL_ERROR'])
       expect(headers.get('Access-Control-Allow-Origin')).toBe(ORIGIN)
     })
@@ -230,6 +237,15 @@ describe('Worker 端到端', () => {
       expect([status, body.error]).toEqual([409, 'EVENT_ENDED'])
       expect(headers.get('Access-Control-Allow-Origin')).toBe(ORIGIN)
       expect(upload.uploads).toBe(0)
+    })
+
+    it('太多人同時上傳時回 429 並附上等待時間，不碰 Drive', async () => {
+      for (let i = 0; i < 50; i++) await uploadPhoto()
+      const { status, headers, body } = await uploadPhoto()
+      expect([status, body.error]).toEqual([429, 'RATE_LIMIT_EXCEEDED'])
+      expect(body.retryAfter).toBeGreaterThan(0)
+      expect(Number(headers.get('Retry-After'))).toBeGreaterThan(0)
+      expect(upload.uploads).toBe(50)
     })
 
     it('設定公開權限或讀回資訊失敗只記 log，不讓上傳失敗', async () => {

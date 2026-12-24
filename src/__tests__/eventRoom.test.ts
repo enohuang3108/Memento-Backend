@@ -1,3 +1,4 @@
+import { DAILY_LIMIT } from '../utils/uploadQuota'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   advance,
@@ -80,8 +81,10 @@ describe('EventRoom', () => {
       ws.receive({ sessionId: 'legacy' })
       expect(ws.ofType('joined')).toHaveLength(1)
 
+      // 之後訊息裡夾帶別的 sessionId 也換不掉身分：用 legacy 再連一次，被取代的還是這條
       ws.receive({ type: 'danmaku', content: '恭喜', sessionId: 'someone-else' })
-      expect(ws.ofType('danmaku')[0].sessionId).toBe('legacy')
+      await join(room, 'legacy')
+      expect(ws.closed?.code).toBe(4001)
     })
 
     it('還沒 join 就送訊息會被要求重連', async () => {
@@ -135,13 +138,14 @@ describe('EventRoom', () => {
   })
 
   describe('rate limit', () => {
-    it('join 之後彈幕限制真的有效，廣播帶的是真正的 sessionId', async () => {
+    it('join 之後彈幕限制真的有效，廣播不帶發送者的 sessionId', async () => {
       const room = createRoom(storage)
       const ws = await join(room, 'guest')
       ws.receive({ type: 'danmaku', content: '第一則' })
       ws.receive({ type: 'danmaku', content: '第二則' })
 
-      expect(ws.ofType('danmaku').map(m => [m.content, m.sessionId])).toEqual([['第一則', 'guest']])
+      expect(ws.ofType('danmaku').map(m => m.content)).toEqual(['第一則'])
+      expect(JSON.stringify(ws.ofType('danmaku'))).not.toContain('guest')
       expect(ws.ofType('error')[0]).toMatchObject({ code: 'RATE_LIMIT_EXCEEDED', retryAfter: 2000 })
 
       await advance(2 * SECOND)
@@ -179,6 +183,43 @@ describe('EventRoom', () => {
     })
   })
 
+  describe('上傳額度', () => {
+    const reserve = async (room: ReturnType<typeof createRoom>) => {
+      const response = await roomRequest(room, 'POST', '/reserve-upload')
+      return { status: response.status, body: await response.json() as any }
+    }
+
+    it('10 秒內最多 50 張，被擋下的人知道要等多久，時間到了就能再傳', async () => {
+      const room = createRoom(storage)
+      const results = []
+      for (let i = 0; i < 51; i++) results.push(await reserve(room))
+      expect(results.filter(r => r.status === 200)).toHaveLength(50)
+      expect(results[50]).toMatchObject({ status: 429, body: { error: 'RATE_LIMIT_EXCEEDED' } })
+      expect(results[50].body.retryAfter).toBeGreaterThan(0)
+      expect(results[50].body.retryAfter).toBeLessThanOrEqual(10 * SECOND)
+
+      await advance(results[50].body.retryAfter)
+      expect((await reserve(room)).status).toBe(200)
+    })
+
+    it('一天的總量在 DO 重啟後照算，滿了回 409，隔天重新計算', async () => {
+      storage.data.set('uploadDay', { startedAt: Date.now(), count: DAILY_LIMIT - 1 })
+      expect((await reserve(createRoom(storage))).status).toBe(200)
+      expect(await reserve(createRoom(storage))).toMatchObject({
+        status: 409,
+        body: { error: 'EVENT_PHOTO_LIMIT' },
+      })
+      await advance(24 * 60 * MINUTE)
+      expect((await reserve(createRoom(storage))).status).toBe(200)
+    })
+
+    it('計數存不進 storage 時不擋訪客', async () => {
+      const room = createRoom(storage)
+      storage.put = async () => { throw new Error('storage down') }
+      expect((await reserve(room)).status).toBe(200)
+    })
+  })
+
   describe('photo_added 來源', () => {
     it('只接受 Google 網域的圖片', async () => {
       const room = createRoom(storage)
@@ -194,7 +235,7 @@ describe('EventRoom', () => {
       send(2, 'https://lh3.googleusercontent.com/a=s0')
       expect(display.ofType('photo_added')[0].photo).toMatchObject({
         id: fileId(2),
-        sessionId: 'guest',
+        sessionId: 'upload',
       })
       expect(guest.ofType('photo_added')).toHaveLength(0)
     })
@@ -605,6 +646,11 @@ describe('EventRoom', () => {
       expect(drive.listCalls).toHaveLength(calls + 1)
       await advance(20 * SECOND)
       expect(drive.listCalls).toHaveLength(calls + 3)
+    })
+
+    it('結束的活動不給上傳額度', async () => {
+      const response = await roomRequest(await endedRoom(), 'POST', '/reserve-upload')
+      expect([response.status, (await response.json() as any).error]).toEqual([409, 'EVENT_ENDED'])
     })
 
     it('結束的活動不收上傳通知；DO 剛被回收時收得到', async () => {

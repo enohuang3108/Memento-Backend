@@ -62,7 +62,8 @@ export type ServerMessage =
   | { type: 'photo_added'; photo: Photo }
   | { type: 'theme_changed'; theme: string; timestamp: number }
   | { type: 'event_updated'; title?: string; photoCount: number; participantCount: number; timestamp: number }
-  | { type: 'danmaku'; id: string; content: string; sessionId: string; timestamp: number }
+  // 不帶發送者的 sessionId：拿到它就能冒充對方重連，把人踢下線
+  | { type: 'danmaku'; id: string; content: string; timestamp: number }
   | { type: 'activity_ended'; activityId: string; reason: string; timestamp: number }
   | { type: 'pong' }
   | { type: 'error'; code: string; message: string; retryAfter?: number }
