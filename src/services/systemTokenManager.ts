@@ -14,6 +14,11 @@ interface SystemTokens {
   updatedAt: number
 }
 
+// 每個 isolate 記住自己刷新過的 token：KV 寫入失敗或還沒同步到時，不用每個請求都再刷新一次
+const refreshedTokens = new WeakMap<Env, SystemTokens>()
+
+const REFRESH_BUFFER_MS = 5 * 60 * 1000
+
 /**
  * Get system tokens from storage
  */
@@ -64,14 +69,22 @@ export async function getSystemAccessToken(env: Env): Promise<string> {
 
   // Check if token needs refresh (5 min buffer)
   const now = Date.now()
-  const needsRefresh = tokens.expiresAt < now + 5 * 60 * 1000
+  const needsRefresh = tokens.expiresAt < now + REFRESH_BUFFER_MS
 
   if (needsRefresh) {
     if (!tokens.refreshToken) {
       throw new Error('No refresh token available. Please re-authorize at /admin/auth/google')
     }
 
-    console.log('System access token expired, refreshing...')
+    // 比對 refresh token：管理員重新授權後不能再用舊帳號的 token
+    const refreshed = refreshedTokens.get(env)
+    if (
+      refreshed &&
+      refreshed.refreshToken === tokens.refreshToken &&
+      refreshed.expiresAt >= now + REFRESH_BUFFER_MS
+    ) {
+      return refreshed.accessToken
+    }
 
     // Refresh the token
     const newAccessToken = await refreshAccessToken(tokens.refreshToken, {
@@ -87,9 +100,13 @@ export async function getSystemAccessToken(env: Env): Promise<string> {
       updatedAt: now,
     }
 
-    await storeTokens(env, updatedTokens)
-
-    console.log('System token refreshed successfully')
+    refreshedTokens.set(env, updatedTokens)
+    try {
+      await storeTokens(env, updatedTokens)
+    } catch (error) {
+      // KV 同一個 key 每秒只能寫一次；token 本身是好的，寫不進去不該讓請求失敗
+      console.error('Failed to store refreshed system token:', error)
+    }
 
     return newAccessToken.accessToken
   }

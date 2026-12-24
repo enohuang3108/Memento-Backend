@@ -11,3 +11,7 @@ GOOGLE_CLIENT_SECRET=your-client-secret
 
 # CORS Configuration
 CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5173
+
+# 加密活動網址用的金鑰。本機隨便填一串即可；沒填也能跑，只是網址會用舊的編碼
+# beta 與 production 用 scripts/set-event-id-key.sh 設定，不要寫進 wrangler.toml
+EVENT_ID_KEY=local-dev-only

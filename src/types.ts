@@ -6,13 +6,20 @@ export interface Event {
   createdAt: number
   expiresAt?: number
   status: 'active' | 'ended'
-  driveFolderId: string // Required: Google Drive folder ID for photo storage
   photoCount: number
   participantCount: number
+  theme: string
 }
 
+// DO 內部狀態。driveFolderId 等同主辦人身分，不能放進任何公開回應
+export interface EventRecord extends Omit<Event, 'photoCount' | 'participantCount'> {
+  driveFolderId: string
+}
+
+export type DriveAccess = 'ok' | 'readonly' | 'unknown'
+
 export interface Photo {
-  id: string // ULID
+  id: string // 等於 driveFileId，DO 重啟後才不會變
   activityId: string
   sessionId: string
   driveFileId: string
@@ -30,14 +37,6 @@ export interface DanmakuMessage {
   timestamp: number
 }
 
-export interface ParticipantSession {
-  id: string // UUID v4
-  activityId: string
-  joinedAt: number
-  role: 'participant' | 'display'
-  isActive: boolean
-}
-
 // WebSocket message types
 export type ClientMessage =
   | { type: 'join'; sessionId: string; role: 'participant' | 'display' }
@@ -46,9 +45,23 @@ export type ClientMessage =
   | { type: 'ping' }
 
 export type ServerMessage =
-  | { type: 'joined'; activityId: string; photos: Photo[]; timestamp: number; title?: string; playlist?: Photo[]; currentIndex?: number }
+  | {
+      type: 'joined'
+      activityId: string
+      title?: string
+      theme: string
+      status: Event['status']
+      photos: Photo[]
+      photosReady: boolean
+      photoCount: number
+      participantCount: number
+      timestamp: number
+    }
+  // confirmedEmpty：連續兩次列出空清單，確定是主辦人刪光了，不是 Drive 或重啟造成的
+  | { type: 'photos_synced'; photos: Photo[]; confirmedEmpty?: true; timestamp: number }
   | { type: 'photo_added'; photo: Photo }
-  | { type: 'play_photo'; photo: Photo; index: number; total: number; timestamp: number }
+  | { type: 'theme_changed'; theme: string; timestamp: number }
+  | { type: 'event_updated'; title?: string; photoCount: number; participantCount: number; timestamp: number }
   | { type: 'danmaku'; id: string; content: string; sessionId: string; timestamp: number }
   | { type: 'activity_ended'; activityId: string; reason: string; timestamp: number }
   | { type: 'pong' }
@@ -56,13 +69,15 @@ export type ServerMessage =
 
 // API request/response types
 export interface CreateEventRequest {
-  title?: string
   driveFolderId: string // Required: Google Drive folder ID for photo storage
+  theme?: string
 }
 
 export interface CreateEventResponse {
   event: Event
+  hostToken: string
   qrCodeUrl: string
+  driveAccess: DriveAccess
 }
 
 export interface AddPhotoRequest {
@@ -106,6 +121,9 @@ export interface Env {
   // Google OAuth 2.0 credentials
   GOOGLE_CLIENT_ID: string
   GOOGLE_CLIENT_SECRET: string
+
+  /** 加密活動網址用（見 utils/eventId.ts）。換掉它，用它產生過的活動網址全部失效 */
+  EVENT_ID_KEY?: string
   // System-level tokens (stored in KV or secrets)
   SYSTEM_TOKENS?: KVNamespace
   SYSTEM_GOOGLE_REFRESH_TOKEN?: string

@@ -215,15 +215,11 @@ describe('Events Integration Tests', () => {
     })
 
     it('應該處理無效的 activityId', async () => {
-      // 注意: 'invalid-id' 這種格式會導致後續處理時出現異常
-      // 實際上會返回 500 INTERNAL_ERROR 而不是 400
-      // 這是因為無效的 ID 格式會導致 DO stub 相關操作失敗
       const response = await getEvent('invalid-id', mockEnv)
 
-      // 實際行為: 返回 500 因為處理過程中拋出異常
-      expect(response.status).toBe(500)
+      expect(response.status).toBe(400)
       const data = await response.json() as EventResponse
-      expect(data.error).toBe('INTERNAL_ERROR')
+      expect(data.error).toBe('INVALID_ACTIVITY_ID')
     })
 
     it('應該處理活動不存在的情況 (404)', async () => {
@@ -282,15 +278,11 @@ describe('Events Integration Tests', () => {
     })
 
     it('應該處理無效的 activityId', async () => {
-      // 注意: 'invalid-id' 這種格式會導致後續處理時出現異常
-      // 實際上會返回 500 INTERNAL_ERROR 而不是 400
-      // 這是因為無效的 ID 格式會導致 DO stub 相關操作失敗
       const response = await endEvent('invalid-id', mockEnv)
 
-      // 實際行為: 返回 500 因為處理過程中拋出異常
-      expect(response.status).toBe(500)
+      expect(response.status).toBe(400)
       const data = await response.json() as EventResponse
-      expect(data.error).toBe('INTERNAL_ERROR')
+      expect(data.error).toBe('INVALID_ACTIVITY_ID')
     })
 
     it('應該處理活動不存在的情況 (404)', async () => {

@@ -5,6 +5,10 @@
  * Participants don't need Google accounts - photos are uploaded using organizer's credentials.
  */
 
+import { buildPhotoUrls } from "../utils/photoUrl";
+
+const REQUEST_TIMEOUT_MS = 10_000;
+
 interface OAuthCredentials {
   clientId: string;
   clientSecret: string;
@@ -27,6 +31,7 @@ interface UploadResult {
   driveFileId: string;
   thumbnailUrl: string;
   fullUrl: string;
+  createdTime?: string;
 }
 
 /**
@@ -83,6 +88,7 @@ export async function refreshAccessToken(
       client_secret: credentials.clientSecret,
       grant_type: "refresh_token",
     }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -170,7 +176,7 @@ export async function uploadToGoogleDriveOAuth(
   multipartBodyBuffer.set(closeDelimiterBytes, offset);
 
   const uploadResponse = await fetch(
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
     {
       method: "POST",
       headers: {
@@ -190,50 +196,69 @@ export async function uploadToGoogleDriveOAuth(
   const uploadData = (await uploadResponse.json()) as { id: string };
   const fileId = uploadData.id;
 
-  // Step 2: Make file publicly readable
-  await fetch(
-    `https://www.googleapis.com/drive/v3/files/${fileId}/permissions`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        role: "reader",
-        type: "anyone",
-      }),
-    }
-  );
-
-  // Step 3: Get file info with URLs
-  const fileInfoResponse = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${fileId}?fields=thumbnailLink,webContentLink`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
-  );
-
-  if (!fileInfoResponse.ok) {
-    throw new Error("Failed to get file info");
-  }
-
-  const fileInfo = (await fileInfoResponse.json()) as {
-    thumbnailLink?: string;
-    webContentLink?: string;
-  };
+  // 檔案已經在 Drive 裡了，後面兩步失敗都不能讓上傳失敗，否則訪客重試會多出一張
+  await makePubliclyReadable(fileId, accessToken);
+  const fileInfo = await getUploadedFileInfo(fileId, accessToken);
 
   return {
     driveFileId: fileId,
-    thumbnailUrl:
-      fileInfo.thumbnailLink ||
-      `https://drive.google.com/thumbnail?id=${fileId}`,
-    // Use thumbnailLink with =s0 for full size, as it supports CORS
-    // webContentLink and uc URLs are blocked by CORS/OpaqueResponseBlocking
-    fullUrl: fileInfo.thumbnailLink
-      ? fileInfo.thumbnailLink.replace(/=s\d+$/, "=s0")
-      : `https://drive.google.com/thumbnail?id=${fileId}&sz=s0`,
+    ...buildPhotoUrls(fileId, fileInfo.thumbnailLink),
+    createdTime: fileInfo.createdTime,
   };
+}
+
+async function makePubliclyReadable(
+  fileId: string,
+  accessToken: string
+): Promise<void> {
+  try {
+    const response = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          role: "reader",
+          type: "anyone",
+        }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      }
+    );
+    if (!response.ok) {
+      // 沒有公開權限時，這張照片只能靠會過期的 thumbnailLink 顯示
+      console.error(
+        `[upload] Failed to share ${fileId} (${response.status}):`,
+        await response.text()
+      );
+    }
+  } catch (error) {
+    console.error(`[upload] Failed to share ${fileId}:`, error);
+  }
+}
+
+async function getUploadedFileInfo(
+  fileId: string,
+  accessToken: string
+): Promise<{ thumbnailLink?: string; createdTime?: string }> {
+  try {
+    const response = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${fileId}?fields=thumbnailLink,createdTime&supportsAllDrives=true`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      }
+    );
+    if (response.ok) {
+      return await response.json();
+    }
+    console.error(`[upload] Failed to read ${fileId}: ${response.status}`);
+  } catch (error) {
+    console.error(`[upload] Failed to read ${fileId}:`, error);
+  }
+  return {};
 }
 
 /**
@@ -268,9 +293,10 @@ export async function getFolderName(
   accessToken: string
 ): Promise<string> {
   const response = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${folderId}?fields=name`,
+    `https://www.googleapis.com/drive/v3/files/${folderId}?fields=name&supportsAllDrives=true`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     }
   );
 

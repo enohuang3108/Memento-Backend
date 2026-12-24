@@ -6,6 +6,7 @@
  */
 
 import type { Env } from '../types'
+import { escapeHtml } from '../utils/html'
 import { exchangeCodeForTokens, getAuthorizationUrl } from '../services/googleDriveOAuth'
 
 /**
@@ -46,7 +47,7 @@ export async function handleSystemAuthCallback(request: Request, env: Env): Prom
         <head><title>授權失敗</title><meta charset="utf-8"></head>
         <body style="font-family: system-ui; max-width: 600px; margin: 100px auto; padding: 20px; text-align: center;">
           <h1 style="color: #ef4444;">❌ 系統授權失敗</h1>
-          <p>錯誤: ${error}</p>
+          <p>錯誤: ${escapeHtml(error)}</p>
           <p><a href="/admin/auth/google">重試</a></p>
         </body>
       </html>
@@ -159,10 +160,10 @@ export async function handleSystemAuthCallback(request: Request, env: Env): Prom
               </div>
 
               <h3>Refresh Token (長期有效):</h3>
-              <div class="tokens">${tokens.refreshToken || '未取得'}</div>
+              <div class="tokens">${escapeHtml(tokens.refreshToken || '未取得')}</div>
 
               <h3>Access Token (1小時有效):</h3>
-              <div class="tokens">${tokens.accessToken}</div>
+              <div class="tokens">${escapeHtml(tokens.accessToken)}</div>
 
               <h3>設定方式:</h3>
               <pre>cd workers
@@ -205,7 +206,7 @@ npx wrangler secret put SYSTEM_GOOGLE_ACCESS_TOKEN
         <head><title>授權失敗</title><meta charset="utf-8"></head>
         <body style="font-family: system-ui; max-width: 600px; margin: 100px auto; padding: 20px; text-align: center;">
           <h1 style="color: #ef4444;">❌ 處理授權時發生錯誤</h1>
-          <p>${error instanceof Error ? error.message : '未知錯誤'}</p>
+          <p>${escapeHtml(error instanceof Error ? error.message : '未知錯誤')}</p>
           <p><a href="/admin/auth/google">重試</a></p>
         </body>
       </html>

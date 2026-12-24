@@ -1,670 +1,487 @@
+import { listFolderImages } from '../services/driveFolder'
 import { getFolderName } from '../services/googleDriveOAuth'
 import { getSystemAccessToken } from '../services/systemTokenManager'
 import type {
-  Event as ActivityEvent,
   ClientMessage,
   DurableObjectState,
   Env,
-  ParticipantSession,
+  EventRecord,
   Photo,
+  Event as PublicEvent,
   ServerMessage,
 } from '../types'
-import { encryptId } from '../utils/crypto'
+import { toPublicId } from '../utils/eventId'
+import { generateHostToken, parseBearerToken, tokensMatch } from '../utils/hostToken'
+import { diffPhotos, LISTING_LAG_MS, sortByUploadTime, type DriveListing } from '../utils/photoSync'
+import { isGooglePhotoUrl } from '../utils/photoUrl'
 import { filterProfanity } from '../utils/profanityFilter'
-import { generateULID } from '../utils/ulid'
-import { validateDanmakuContent, validatePhotoUpload } from '../utils/validation'
 import {
-  checkRateLimit as checkRateLimitUtil,
+  checkRateLimit,
   createRateLimitState,
-  recordAction as recordActionUtil,
+  DEFAULT_RATE_LIMIT_CONFIG,
+  recordAction,
   type RateLimitState,
 } from '../utils/rateLimiter'
+import { DEFAULT_THEME, isValidTheme } from '../utils/theme'
+import { generateULID } from '../utils/ulid'
+import {
+  validateDanmakuContent,
+  validateDriveFolderId,
+  validatePhotoUpload,
+} from '../utils/validation'
+
+const MAX_CONNECTIONS = 500
+const EVENT_LIFETIME_MS = 24 * 60 * 60 * 1000
+
+const SYNC_INTERVAL_MS = 10_000
+const HOUSEKEEPING_INTERVAL_MS = 5_000 // 也是 event_updated 的最短間隔
+const TITLE_REFRESH_INTERVAL_MS = 60_000
+const FULL_LIST_INTERVAL_MS = 30 * 60_000
+/** 同步停了這麼久之後，手上的清單就當作過時，重新整份同步 */
+const STALE_LIST_MS = 60_000
+
+const JOIN_TIMEOUT_MS = 30_000
+const SILENCE_TIMEOUT_MS = 150_000
+const MAX_SESSION_ID_LENGTH = 128
+
+const WS_OPEN = 1
+
+const STORAGE_KEYS = [
+  'driveFolderId',
+  'title',
+  'status',
+  'createdAt',
+  'expiresAt',
+  'theme',
+  'hostToken',
+]
+
+type Role = 'participant' | 'display'
+
+interface Connection {
+  ws: WebSocket
+  sessionId: string | null // null = 還沒 join
+  role: Role
+  connectedAt: number
+  lastSeenAt: number
+  hasPinged: boolean
+}
 
 /**
  * EventRoom Durable Object
  *
  * Manages state and WebSocket connections for a single event/activity.
- * Each event gets its own DO instance identified by the 6-digit activity code.
+ * Each event gets its own DO instance, named by its Drive folder ID.
  */
 export class EventRoom {
-  // In-memory state
-  private event: ActivityEvent | null = null
-  private photos: Photo[] = []
-  private driveFileIdSet: Set<string> = new Set() // O(1) duplicate detection
-  private sessions: Map<string, WebSocket> = new Map() // sessionId -> WebSocket
-  private sessionMetadata: Map<string, ParticipantSession> = new Map()
-  private rateLimitState: Map<string, RateLimitState> = new Map()
-  private wsToSessionId: Map<WebSocket, string> = new Map() // WebSocket -> sessionId mapping
-  private env: Env
-  private syncInterval: number | null = null
-  private state: DurableObjectState<Record<string, never>>
+  private event: EventRecord | null = null
+  private hostToken: string | null = null
 
-  constructor(state: DurableObjectState<Record<string, never>>, env: Env) {
-    this.state = state
-    this.env = env
-    // Start syncing photos from Google Drive every 10 seconds
-    this.startPhotoSync()
-  }
+  private photos: Photo[] = []
+  private photosReady = false
+  private notifiedAt: Map<string, number> = new Map() // driveFileId -> 收到通知的時間
+  private emptyListings = 0
+
+  private connections: Map<WebSocket, Connection> = new Map()
+  private sessions: Map<string, Connection> = new Map()
+  private rateLimits: Map<string, RateLimitState> = new Map()
+
+  private syncTimer: ReturnType<typeof setInterval> | null = null
+  private housekeepingTimer: ReturnType<typeof setInterval> | null = null
+  private syncing = false
+  private lastSyncedAt = 0
+  private lastFullListAt = 0
+  private lastTitleCheckAt = 0
+  private lastEventUpdate = ''
+
+  constructor(
+    private state: DurableObjectState<Record<string, never>>,
+    private env: Env
+  ) {}
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
+    const folderId = url.searchParams.get('driveFolderId')
 
-    // WebSocket upgrade
     if (request.headers.get('Upgrade') === 'websocket') {
-      return this.handleWebSocketUpgrade(request)
+      return this.handleWebSocketUpgrade(folderId)
     }
 
-    // Initialize event (POST /init)
-    if (url.pathname === '/init' && request.method === 'POST') {
-      return this.handleInitEvent(request)
+    switch (`${request.method} ${url.pathname}`) {
+      case 'POST /init':
+        return this.handleInitEvent(request)
+      case 'GET /':
+        return this.handleGetEvent(folderId)
+      case 'PATCH /':
+        return this.handleUpdateEvent(request, folderId)
+      case 'DELETE /':
+        return this.handleEndEvent(request, folderId)
+      case 'POST /notify-photo':
+        return this.handleNotifyPhoto(request, folderId)
+      default:
+        return new Response('Not found', { status: 404 })
     }
-
-    // Get event info (GET /)
-    if (url.pathname === '/' && request.method === 'GET') {
-      return this.handleGetEvent(request)
-    }
-
-    // End event (DELETE /)
-    if (url.pathname === '/' && request.method === 'DELETE') {
-      return this.handleEndEvent()
-    }
-
-    // Notify new photo uploaded (POST /notify-photo)
-    if (url.pathname === '/notify-photo' && request.method === 'POST') {
-      return this.handleNotifyPhoto(request)
-    }
-
-    return new Response('Not found', { status: 404 })
   }
 
+  // ---------------------------------------------------------------- HTTP
+
   /**
-   * Initialize event in this DO instance
+   * hostToken 只從這裡發出去：能貼出資料夾 ID 的人就是主辦人
    */
   private async handleInitEvent(request: Request): Promise<Response> {
-    if (this.event) {
-      return new Response(
-        JSON.stringify({ error: 'Event already initialized' }),
-        { status: 409, headers: { 'Content-Type': 'application/json' } }
-      )
-    }
-
     const body = await request.json() as {
-      id: string
       title?: string
       driveFolderId?: string
+      theme?: string
+    }
+    const existed =
+      this.event !== null ||
+      (await this.state.storage.get<string>('driveFolderId')) !== undefined
+
+    const event = await this.restoreEvent(body.driveFolderId ?? null)
+    if (!event) {
+      return errorResponse('INVALID_DRIVE_FOLDER_ID', 'driveFolderId is required', 400)
     }
 
-    if (!body.driveFolderId) {
-      return new Response(
-        JSON.stringify({ error: 'driveFolderId is required' }),
-        { status: 400, headers: { 'Content-Type': 'application/json' } }
-      )
+    // 部署這版之前就存在的活動沒有 token，第一次被認領時補發
+    const isFirstClaim = this.hostToken === null
+    const hostToken = this.hostToken ?? generateHostToken()
+    this.hostToken = hostToken
+
+    if (body.title) event.title = body.title
+    if (isFirstClaim && isValidTheme(body.theme)) event.theme = body.theme
+
+    try {
+      await this.persist({
+        driveFolderId: event.driveFolderId,
+        title: event.title,
+        status: event.status,
+        createdAt: event.createdAt,
+        expiresAt: event.expiresAt,
+        theme: event.theme,
+        hostToken,
+      })
+    } catch (error) {
+      // 沒存進去的 token 重啟後就失效，不能發給主辦人
+      if (isFirstClaim) this.hostToken = null
+      throw error
     }
 
-    // Persist driveFolderId to storage for recovery after DO eviction
-    await this.state.storage.put('driveFolderId', body.driveFolderId)
-
-    this.event = {
-      id: body.id,
-      title: body.title,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 24 * 60 * 60 * 1000, // 24 hours
-      status: 'active',
-      driveFolderId: body.driveFolderId,
-      photoCount: 0,
-      participantCount: 0,
+    if (existed) {
+      return jsonResponse({ error: 'Event already initialized', hostToken }, 409)
     }
-
-    console.log(`[EventRoom] Event initialized and driveFolderId persisted: ${body.driveFolderId}`)
-
-    return new Response(
-      JSON.stringify({ event: this.event }),
-      { headers: { 'Content-Type': 'application/json' } }
-    )
+    return jsonResponse({ event: this.toPublicEvent(event), hostToken })
   }
 
-  /**
-   * Get current event state
-   */
-  private async handleGetEvent(request: Request): Promise<Response> {
-    // Extract driveFolderId from query parameter
-    const url = new URL(request.url)
-    const driveFolderId = url.searchParams.get('driveFolderId')
+  private async handleGetEvent(folderId: string | null): Promise<Response> {
+    const event = await this.restoreEvent(folderId)
+    if (!event) return eventNotFound()
 
-    console.log(`[EventRoom] handleGetEvent called, event exists: ${this.event !== null}, driveFolderId: ${driveFolderId}`)
-
-    // Auto-restart if event is null
-    if (!this.event) {
-      console.log(`[EventRoom] Event is null, attempting auto-restart...`)
-      await this.autoRestartEvent(driveFolderId)
-      console.log(`[EventRoom] Auto-restart completed, event exists: ${this.event !== null}`)
+    if (!event.title) {
+      await this.refreshTitle(event)
     }
 
-    if (!this.event) {
-      console.error(`[EventRoom] Event still null after auto-restart, returning 404`)
-      return new Response(
-        JSON.stringify({ error: 'Event not found' }),
-        { status: 404, headers: { 'Content-Type': 'application/json' } }
-      )
-    }
-
-    // Update participant count
-    this.event.participantCount = this.sessionMetadata.size
-
-    return new Response(
-      JSON.stringify({
-        event: this.event,
-        photos: this.photos,
-        activeConnections: this.sessions.size,
-      }),
-      { headers: { 'Content-Type': 'application/json' } }
-    )
+    return jsonResponse({
+      event: this.toPublicEvent(event),
+      activeConnections: this.connections.size,
+    })
   }
 
-  /**
-   * End the event
-   */
-  private async handleEndEvent(): Promise<Response> {
-    if (!this.event) {
-      return new Response(
-        JSON.stringify({ error: 'Event not found' }),
-        { status: 404, headers: { 'Content-Type': 'application/json' } }
-      )
+  private async handleUpdateEvent(request: Request, folderId: string | null): Promise<Response> {
+    const event = await this.restoreEvent(folderId)
+    if (!event) return eventNotFound()
+
+    const denied = await this.rejectUnlessHost(request)
+    if (denied) return denied
+
+    const body = await request.json().catch(() => null) as { theme?: unknown } | null
+    const theme = body?.theme
+    if (!isValidTheme(theme)) {
+      return errorResponse('INVALID_THEME', '主題格式不正確', 400)
     }
 
-    this.event.status = 'ended'
+    await this.persist({ theme })
+    event.theme = theme
+    this.broadcast({ type: 'theme_changed', theme, timestamp: Date.now() })
 
-    // Stop photo sync
-    this.stopPhotoSync()
+    return jsonResponse({ event: this.toPublicEvent(event) })
+  }
 
-    // Broadcast to all connected clients
+  private async handleEndEvent(request: Request, folderId: string | null): Promise<Response> {
+    const event = await this.restoreEvent(folderId)
+    if (!event) return eventNotFound()
+
+    const denied = await this.rejectUnlessHost(request)
+    if (denied) return denied
+
+    // 要存下來，不然 DO 重啟後會變回 active
+    await this.persist({ status: 'ended' })
+    event.status = 'ended'
+
     this.broadcast({
       type: 'activity_ended',
-      activityId: this.event.id,
+      activityId: event.id,
       reason: 'Host ended the event',
       timestamp: Date.now(),
     })
-
-    // Close all WebSocket connections
-    for (const ws of this.sessions.values()) {
-      ws.close(1000, 'Event ended')
+    for (const conn of [...this.connections.values()]) {
+      this.closeConnection(conn, 1000, 'Event ended')
     }
-    this.sessions.clear()
-    this.sessionMetadata.clear()
-    this.rateLimitState.clear()
-    this.wsToSessionId.clear()
 
-    return new Response(
-      JSON.stringify({ success: true, event: this.event }),
-      { headers: { 'Content-Type': 'application/json' } }
-    )
+    return jsonResponse({ success: true, event: this.toPublicEvent(event) })
   }
 
   /**
-   * Handle instant photo notification from upload handler
-   * This reduces the 10-second polling delay to near-instant display
+   * 上傳完成立刻通知，不用等下一次 Drive 同步
    */
-  private async handleNotifyPhoto(request: Request): Promise<Response> {
-    if (!this.event || this.event.status !== 'active') {
-      return new Response(
-        JSON.stringify({ error: 'Event not active' }),
-        { status: 400, headers: { 'Content-Type': 'application/json' } }
-      )
+  private async handleNotifyPhoto(request: Request, folderId: string | null): Promise<Response> {
+    const event = await this.restoreEvent(folderId)
+    if (!event) return eventNotFound()
+    if (event.status !== 'active') {
+      return errorResponse('EVENT_ENDED', 'Event is not active', 409)
     }
 
     const body = await request.json() as {
       driveFileId: string
       thumbnailUrl: string
       fullUrl: string
+      createdTime?: string
       width?: number
       height?: number
     }
-
-    // Check if photo already exists
-    if (this.driveFileIdSet.has(body.driveFileId)) {
-      return new Response(
-        JSON.stringify({ success: true, duplicate: true }),
-        { headers: { 'Content-Type': 'application/json' } }
-      )
-    }
-
-    // Create photo object
-    const photo: Photo = {
-      id: generateULID(),
-      activityId: this.event.id,
-      sessionId: 'upload', // Uploaded via HTTP endpoint
+    const createdAt = Date.parse(body.createdTime ?? '')
+    const added = this.addPhoto(event, {
+      id: body.driveFileId,
+      activityId: event.id,
+      sessionId: 'upload',
       driveFileId: body.driveFileId,
       thumbnailUrl: body.thumbnailUrl,
       fullUrl: body.fullUrl,
-      uploadedAt: Date.now(),
-      width: body.width,
-      height: body.height,
-    }
-
-    // Add to photos array and tracking set
-    this.photos.push(photo)
-    this.driveFileIdSet.add(photo.driveFileId)
-    this.event.photoCount = this.photos.length
-
-    // Broadcast to Display clients
-    this.broadcastToDisplays({
-      type: 'photo_added',
-      photo,
+      uploadedAt: Number.isNaN(createdAt) ? Date.now() : createdAt,
+      width: toDimension(body.width),
+      height: toDimension(body.height),
     })
 
-    console.log(`[EventRoom] Instant photo notification: ${photo.driveFileId} (total: ${this.photos.length})`)
-
-    return new Response(
-      JSON.stringify({ success: true, photo }),
-      { headers: { 'Content-Type': 'application/json' } }
-    )
+    return jsonResponse({ success: true, duplicate: !added })
   }
 
-  /**
-   * Handle WebSocket upgrade
-   */
-  private async handleWebSocketUpgrade(request: Request): Promise<Response> {
-    // Extract driveFolderId from query parameter
-    const url = new URL(request.url)
-    const driveFolderId = url.searchParams.get('driveFolderId')
-
-    // Auto-restart if event is null (DO was evicted)
-    if (!this.event) {
-      await this.autoRestartEvent(driveFolderId)
+  private async rejectUnlessHost(request: Request): Promise<Response | null> {
+    const token = parseBearerToken(request.headers.get('Authorization'))
+    if (!token) {
+      return errorResponse('HOST_TOKEN_REQUIRED', '只有主辦人可以執行這個操作', 401)
     }
+    if (!this.hostToken || !(await tokensMatch(token, this.hostToken))) {
+      return errorResponse('HOST_TOKEN_INVALID', '主辦人憑證無效，請重新貼上資料夾連結取得權限', 403)
+    }
+    return null
+  }
 
-    if (!this.event) {
+  // ----------------------------------------------------------- WebSocket
+
+  private async handleWebSocketUpgrade(folderId: string | null): Promise<Response> {
+    const event = await this.restoreEvent(folderId)
+    if (!event) {
       return new Response('Event not found', { status: 404 })
     }
 
-    // Auto-restart ended events when reconnecting
-    if (this.event.status === 'ended') {
-      console.log(`[EventRoom] Auto-restarting ended event: ${this.event.id}`)
-      this.event.status = 'active'
-      // Extend expiration time by 24 hours
-      this.event.expiresAt = Date.now() + 24 * 60 * 60 * 1000
+    if (this.connections.size >= MAX_CONNECTIONS) {
+      this.sweepConnections()
     }
-
-    // Check connection limit (max 500 per DO)
-    if (this.sessions.size >= 500) {
-      console.error(`[EventRoom] Connection limit reached: ${this.sessions.size}/500`)
+    if (this.connections.size >= MAX_CONNECTIONS) {
+      console.error(`[EventRoom] Connection limit reached: ${MAX_CONNECTIONS}`)
       return new Response('Too many connections', { status: 503 })
     }
 
-    // Connection count monitoring - warn when approaching limit
-    if (this.sessions.size >= 450) {
-      console.warn(`[EventRoom] Connection count approaching limit: ${this.sessions.size}/500`)
-    } else if (this.sessions.size >= 400 && this.sessions.size % 50 === 0) {
-      console.log(`[EventRoom] Connection count: ${this.sessions.size}/500`)
+    const pair = new (globalThis as any).WebSocketPair()
+    const client = pair[0]
+    const server = pair[1] as WebSocket
+    ;(server as any).accept()
+
+    const now = Date.now()
+    const conn: Connection = {
+      ws: server,
+      sessionId: null,
+      role: 'participant',
+      connectedAt: now,
+      lastSeenAt: now,
+      hasPinged: false,
     }
+    this.connections.set(server, conn)
 
-    // Create WebSocket pair
-    const webSocketPair = new (globalThis as any).WebSocketPair()
-    const client = webSocketPair[0]
-    const server = webSocketPair[1] as WebSocket
-
-    // Accept the connection
-    (server as any).accept()
-
-    // Store temporarily until we get session ID from client
-    const tempId = generateULID()
-    this.sessions.set(tempId, server)
-    this.wsToSessionId.set(server, tempId) // Track WebSocket -> sessionId mapping
-
-    // Setup message handlers
-    server.addEventListener('message', async (event: MessageEvent) => {
-      try {
-        const message = JSON.parse(event.data as string) as ClientMessage & { sessionId?: string }
-
-        // Handle initial join message to get session ID and role
-        if (message.type === 'join' && message.sessionId) {
-          const { sessionId, role } = message
-
-          console.log(`[EventRoom] Join request: sessionId=${sessionId}, role=${role}, tempId=${tempId}`)
-          console.log(`[EventRoom] sessions.has(tempId)=${this.sessions.has(tempId)}, sessions.size=${this.sessions.size}`)
-
-          // Move from temp ID to actual session ID
-          // Check if tempId exists OR if this is a reconnect with same sessionId
-          const hasTempId = this.sessions.has(tempId)
-          const isReconnect = !hasTempId && this.wsToSessionId.get(server) === tempId
-
-          if (hasTempId || isReconnect) {
-            // Clean up tempId if it exists
-            if (hasTempId) {
-              this.sessions.delete(tempId)
-            }
-
-            // Set the actual session (will overwrite if reconnecting with same sessionId)
-            this.sessions.set(sessionId, server)
-            this.wsToSessionId.set(server, sessionId) // Update WebSocket -> sessionId mapping
-
-            // Create session metadata with role
-            this.sessionMetadata.set(sessionId, {
-              id: sessionId,
-              activityId: this.event!.id,
-              joinedAt: Date.now(),
-              role: role || 'participant',
-              isActive: true,
-            })
-
-            // Initialize rate limit state
-            this.rateLimitState.set(sessionId, createRateLimitState())
-
-            // Update participant count
-            this.event!.participantCount = this.sessionMetadata.size
-
-            // Send joined response BEFORE async operations to avoid race conditions
-            const joinedMessage: ServerMessage = {
-              type: 'joined',
-              activityId: this.event!.id,
-              photos: this.photos,
-              timestamp: Date.now(),
-              title: this.event!.title,
-            }
-
-            if (role === 'display') {
-              console.log(`[EventRoom] Display client joined: ${sessionId}, photos: ${this.photos.length}`)
-            }
-
-            server.send(JSON.stringify(joinedMessage))
-
-            // Fetch latest folder name from Google Drive (async, non-blocking)
-            // This runs after the joined message is sent
-            getSystemAccessToken(this.env)
-              .then(systemToken => getFolderName(this.event!.driveFolderId, systemToken))
-              .then(folderName => {
-                if (folderName && this.event && folderName !== this.event.title) {
-                  console.log(`[EventRoom] Folder name updated: "${this.event.title}" → "${folderName}"`)
-                  this.event.title = folderName
-                }
-              })
-              .catch(error => {
-                console.error('[EventRoom] Failed to get folder name on join:', error)
-              })
-
-            return
-          } else {
-            console.error(`[EventRoom] Join failed: tempId not found. tempId=${tempId}, sessions keys:`, [...this.sessions.keys()])
-          }
-        }
-
-        // Legacy: Handle old-style sessionId message (backward compatibility)
-        if ('sessionId' in message && message.sessionId && message.type !== 'join') {
-          const sessionId = message.sessionId as string
-
-          // Move from temp ID to actual session ID
-          if (this.sessions.has(tempId)) {
-            this.sessions.delete(tempId)
-            this.sessions.set(sessionId, server)
-            this.wsToSessionId.set(server, sessionId)
-
-            this.sessionMetadata.set(sessionId, {
-              id: sessionId,
-              activityId: this.event!.id,
-              joinedAt: Date.now(),
-              role: 'participant',
-              isActive: true,
-            })
-
-            this.rateLimitState.set(sessionId, createRateLimitState())
-
-            this.event!.participantCount = this.sessionMetadata.size
-
-            // Send joined response BEFORE async operations
-            server.send(JSON.stringify({
-              type: 'joined',
-              activityId: this.event!.id,
-              photos: this.photos,
-              timestamp: Date.now(),
-              title: this.event!.title,
-            } as ServerMessage))
-
-            // Fetch latest folder name from Google Drive (async, non-blocking)
-            getSystemAccessToken(this.env)
-              .then(systemToken => getFolderName(this.event!.driveFolderId, systemToken))
-              .then(folderName => {
-                if (folderName && this.event && folderName !== this.event.title) {
-                  console.log(`[EventRoom] Folder name updated: "${this.event.title}" → "${folderName}"`)
-                  this.event.title = folderName
-                }
-              })
-              .catch(error => {
-                console.error('[EventRoom] Failed to get folder name on join:', error)
-              })
-
-            return
-          }
-        }
-
-        await this.handleWebSocketMessage(message, tempId, server)
-      } catch (error) {
-        console.error('WebSocket message error:', error)
-        server.send(JSON.stringify({
-          type: 'error',
-          code: 'INVALID_MESSAGE',
-          message: 'Invalid message format',
-        } as ServerMessage))
-      }
+    server.addEventListener('message', (message: MessageEvent) => {
+      this.handleMessage(conn, message.data).catch(error => {
+        console.error('[EventRoom] WebSocket message error:', error)
+        this.sendError(conn, 'INVALID_MESSAGE', 'Invalid message format')
+      })
     })
+    // 對方關閉後這一端也要關，不然連線會停在半關閉狀態
+    server.addEventListener('close', () => this.closeConnection(conn, 1000, 'Closed'))
+    server.addEventListener('error', () => this.closeConnection(conn, 1011, 'WebSocket error'))
 
-    server.addEventListener('close', () => {
-      // Get the actual sessionId for this WebSocket
-      const actualSessionId = this.wsToSessionId.get(server)
+    this.startTimers()
 
-      if (actualSessionId) {
-        // Only remove session if the current WebSocket is the one being closed
-        // This prevents race condition where a reconnected client's session
-        // gets deleted by the old connection's close handler
-        if (this.sessions.get(actualSessionId) === server) {
-          this.sessions.delete(actualSessionId)
-          this.sessionMetadata.delete(actualSessionId)
-          this.rateLimitState.delete(actualSessionId)
-
-          // Update participant count
-          if (this.event) {
-            this.event.participantCount = this.sessionMetadata.size
-          }
-        }
-
-        // Always clean up the wsToSessionId mapping for the closed WebSocket
-        this.wsToSessionId.delete(server)
-      }
-    })
-
-    server.addEventListener('error', (ev: Event) => {
-      console.error('WebSocket error:', ev)
-    })
-
-    return new Response(null, {
-      status: 101,
-      webSocket: client as any, // Cloudflare Workers Response type
-    } as any)
+    return new Response(null, { status: 101, webSocket: client } as any)
   }
 
-  /**
-   * Handle incoming WebSocket message
-   */
-  private async handleWebSocketMessage(
-    message: ClientMessage,
-    sessionId: string,
-    ws: WebSocket
-  ): Promise<void> {
-    if (!this.event || this.event.status !== 'active') {
-      ws.send(JSON.stringify({
-        type: 'error',
-        code: 'EVENT_INACTIVE',
-        message: 'Event is not active',
-      } as ServerMessage))
+  private async handleMessage(conn: Connection, data: unknown): Promise<void> {
+    // 已經被取代或清掉的連線，close 完成前可能還會送來訊息
+    if (!this.connections.has(conn.ws) || !this.event) return
+    conn.lastSeenAt = Date.now()
+
+    const message = JSON.parse(data as string) as ClientMessage & { sessionId?: unknown }
+
+    if (message.type === 'join') {
+      if (!isValidSessionId(message.sessionId)) {
+        this.sendError(conn, 'INVALID_MESSAGE', 'Invalid sessionId')
+        return
+      }
+      return this.handleJoin(conn, message.sessionId, message.role === 'display' ? 'display' : 'participant')
+    }
+
+    if (!conn.sessionId) {
+      // 最早上線的前端只送 { sessionId }，沒有 type
+      if (isValidSessionId(message.sessionId)) {
+        return this.handleJoin(conn, message.sessionId, 'participant')
+      }
+      this.sendError(conn, 'SESSION_EXPIRED', 'Session expired, please reconnect')
+      this.closeConnection(conn, 4000, 'Session expired')
       return
     }
 
-    // Get actual sessionId from WebSocket mapping
-    const actualSessionId = this.wsToSessionId.get(ws)
+    // 活動結束後連線還留著，心跳要照回，不然前端會以為斷線而一直重連
+    if (message.type === 'ping') {
+      conn.hasPinged = true
+      this.send(conn, { type: 'pong' })
+      return
+    }
 
-    // Check if session metadata exists (may be lost after DO eviction)
-    if (!actualSessionId || !this.sessionMetadata.has(actualSessionId)) {
-      // Session metadata lost - request client to reconnect
-      ws.send(JSON.stringify({
-        type: 'error',
-        code: 'SESSION_EXPIRED',
-        message: 'Session expired, please reconnect',
-      } as ServerMessage))
-      ws.close(4000, 'Session expired')
+    if (this.event.status !== 'active') {
+      this.sendError(conn, 'EVENT_INACTIVE', 'Event is not active')
       return
     }
 
     switch (message.type) {
-      case 'ping':
-        // Fixed format for react-use-websocket heartbeat compatibility
-        ws.send('{"type":"pong"}')
-        break
-
       case 'photo_added':
-        await this.handlePhotoAdded(message, sessionId, ws)
-        break
-
+        return this.handlePhotoAdded(conn, conn.sessionId, this.event, message)
       case 'danmaku':
-        await this.handleDanmaku(message, sessionId, ws)
-        break
-
+        return this.handleDanmaku(conn, conn.sessionId, message)
       default:
-        ws.send(JSON.stringify({
-          type: 'error',
-          code: 'UNKNOWN_MESSAGE_TYPE',
-          message: 'Unknown message type',
-        } as ServerMessage))
+        this.sendError(conn, 'UNKNOWN_MESSAGE_TYPE', 'Unknown message type')
     }
   }
 
-  /**
-   * Handle photo_added message
-   */
-  private async handlePhotoAdded(
-    message: Extract<ClientMessage, { type: 'photo_added' }>,
-    sessionId: string,
-    ws: WebSocket
-  ): Promise<void> {
-    // Validate photo data
-    const validation = validatePhotoUpload({
-      driveFileId: message.driveFileId,
-      thumbnailUrl: message.thumbnailUrl,
-      fullUrl: message.fullUrl,
-    })
+  private async handleJoin(conn: Connection, sessionId: string, role: Role): Promise<void> {
+    const event = this.event!
 
-    if (!validation.valid) {
-      ws.send(JSON.stringify({
-        type: 'error',
-        code: 'INVALID_PHOTO',
-        message: validation.errors.join(', '),
-      } as ServerMessage))
-      return
+    if (conn.sessionId && conn.sessionId !== sessionId) {
+      this.sessions.delete(conn.sessionId)
+    }
+    const previous = this.sessions.get(sessionId)
+    conn.sessionId = sessionId
+    conn.role = role
+    this.sessions.set(sessionId, conn)
+    if (previous && previous !== conn) {
+      this.closeConnection(previous, 4001, 'Replaced')
     }
 
-    // Check for duplicate photo (already added via /notify-photo or Drive sync)
-    if (this.driveFileIdSet.has(message.driveFileId)) {
-      // Already exists, silently ignore (not an error, just a race condition)
-      console.log(`[EventRoom] Duplicate photo ignored via WebSocket: ${message.driveFileId}`)
-      return
+    const shouldRevive = role === 'display' && event.status === 'ended'
+    if (shouldRevive) {
+      event.status = 'active'
+      event.expiresAt = Date.now() + EVENT_LIFETIME_MS
+      this.markListStale()
     }
 
-    // Check rate limit (20 photos / 60 seconds)
-    const state = this.rateLimitState.get(sessionId)
-    if (state) {
-      const rateLimitCheck = checkRateLimitUtil(state, 'photo')
-      if (!rateLimitCheck.allowed) {
-        ws.send(JSON.stringify({
-          type: 'error',
-          code: 'RATE_LIMIT_EXCEEDED',
-          message: 'Too many photo uploads. Please wait.',
-          retryAfter: rateLimitCheck.retryAfter,
-        } as ServerMessage))
-        return
+    this.sendJoined(conn, event)
+
+    if (shouldRevive) {
+      console.log(`[EventRoom] Event revived by display: ${event.id}`)
+      // event_updated 沒有 status，留在房裡的訪客要靠 joined 才知道活動復活
+      for (const other of [...this.sessions.values()]) {
+        if (other !== conn) this.sendJoined(other, event)
       }
+      this.runSync()
+      await this.persist({ status: event.status, expiresAt: event.expiresAt })
+        .catch(error => console.error('[EventRoom] Failed to persist revival:', error))
+    }
+  }
+
+  private sendJoined(conn: Connection, event: EventRecord): void {
+    this.send(conn, {
+      type: 'joined',
+      activityId: event.id,
+      title: event.title,
+      theme: event.theme,
+      status: event.status,
+      photos: conn.role === 'display' ? this.photos : [],
+      photosReady: this.photosReady,
+      photoCount: this.photos.length,
+      participantCount: this.sessions.size,
+      timestamp: Date.now(),
+    })
+  }
+
+  private handlePhotoAdded(
+    conn: Connection,
+    sessionId: string,
+    event: EventRecord,
+    message: Extract<ClientMessage, { type: 'photo_added' }>
+  ): void {
+    const { valid, errors } = validatePhotoUpload(message)
+    if (!valid) {
+      this.sendError(conn, 'INVALID_PHOTO', errors.join(', '))
+      return
+    }
+    if (!isGooglePhotoUrl(message.thumbnailUrl) || !isGooglePhotoUrl(message.fullUrl)) {
+      this.sendError(conn, 'INVALID_PHOTO', 'Photo URL must be hosted by Google')
+      return
     }
 
-    // Create photo object
-    const photo: Photo = {
-      id: generateULID(),
-      activityId: this.event!.id,
+    // 舊版前端上傳後會再送一次，多半已經由 /notify-photo 加過了
+    if (this.hasPhoto(message.driveFileId)) return
+
+    if (!this.consumeRateLimit(conn, sessionId, 'photo', 'Too many photo uploads. Please wait.')) {
+      return
+    }
+
+    this.addPhoto(event, {
+      id: message.driveFileId,
+      activityId: event.id,
       sessionId,
       driveFileId: message.driveFileId,
       thumbnailUrl: message.thumbnailUrl,
       fullUrl: message.fullUrl,
       uploadedAt: Date.now(),
-      width: message.width,
-      height: message.height,
-    }
-
-    // Add to photos array and tracking set
-    this.photos.push(photo)
-    this.driveFileIdSet.add(photo.driveFileId)
-    this.event!.photoCount = this.photos.length
-
-    // Record upload timestamp for rate limiting
-    if (state) {
-      const newState = recordActionUtil(state, 'photo')
-      this.rateLimitState.set(sessionId, newState)
-    }
-
-    // Broadcast to Display clients only (reduces 99%+ broadcast volume)
-    this.broadcastToDisplays({
-      type: 'photo_added',
-      photo,
+      width: toDimension(message.width),
+      height: toDimension(message.height),
     })
   }
 
-  /**
-   * Handle danmaku message
-   */
-  private async handleDanmaku(
-    message: Extract<ClientMessage, { type: 'danmaku' }>,
+  private handleDanmaku(
+    conn: Connection,
     sessionId: string,
-    ws: WebSocket
-  ): Promise<void> {
-    // Validate content
-    const validation = validateDanmakuContent(message.content)
-    if (!validation.valid) {
-      ws.send(JSON.stringify({
-        type: 'error',
-        code: 'INVALID_DANMAKU',
-        message: validation.errors.join(', '),
-      } as ServerMessage))
+    message: Extract<ClientMessage, { type: 'danmaku' }>
+  ): void {
+    const { valid, errors } = validateDanmakuContent(message.content)
+    if (!valid) {
+      this.sendError(conn, 'INVALID_DANMAKU', errors.join(', '))
+      return
+    }
+    if (!filterProfanity(message.content).clean) {
+      this.sendError(conn, 'PROFANITY_DETECTED', 'Message contains inappropriate content')
+      return
+    }
+    if (
+      !this.consumeRateLimit(
+        conn,
+        sessionId,
+        'danmaku',
+        'Please wait before sending another message'
+      )
+    ) {
       return
     }
 
-    // Filter profanity
-    const filterResult = filterProfanity(message.content)
-    if (!filterResult.clean) {
-      ws.send(JSON.stringify({
-        type: 'error',
-        code: 'PROFANITY_DETECTED',
-        message: 'Message contains inappropriate content',
-      } as ServerMessage))
-      return
-    }
-
-    // Check rate limit (1 danmaku / 2 seconds)
-    const state = this.rateLimitState.get(sessionId)
-    if (state) {
-      const rateLimitCheck = checkRateLimitUtil(state, 'danmaku')
-      if (!rateLimitCheck.allowed) {
-        ws.send(JSON.stringify({
-          type: 'error',
-          code: 'RATE_LIMIT_EXCEEDED',
-          message: 'Please wait before sending another message',
-          retryAfter: rateLimitCheck.retryAfter,
-        } as ServerMessage))
-        return
-      }
-    }
-
-    // Record send timestamp for rate limiting
-    if (state) {
-      const newState = recordActionUtil(state, 'danmaku')
-      this.rateLimitState.set(sessionId, newState)
-    }
-
-    // Broadcast danmaku (NO STORAGE - ephemeral only)
+    // NO STORAGE - ephemeral only
     this.broadcast({
       type: 'danmaku',
       id: generateULID(),
@@ -674,250 +491,312 @@ export class EventRoom {
     })
   }
 
+  private consumeRateLimit(
+    conn: Connection,
+    sessionId: string,
+    action: 'photo' | 'danmaku',
+    deniedMessage: string
+  ): boolean {
+    const limits = this.rateLimits.get(sessionId) ?? createRateLimitState()
+    const { allowed, retryAfter } = checkRateLimit(limits, action)
+    if (!allowed) {
+      this.sendError(conn, 'RATE_LIMIT_EXCEEDED', deniedMessage, retryAfter)
+      return false
+    }
+    this.rateLimits.set(sessionId, recordAction(limits, action))
+    return true
+  }
 
-  /**
-   * Broadcast message to all connected clients
-   */
-  private broadcast(message: ServerMessage): void {
+  // ----------------------------------------------------------- Broadcast
+
+  private send(conn: Connection, message: ServerMessage): void {
+    this.sendRaw(conn, JSON.stringify(message))
+  }
+
+  private sendError(conn: Connection, code: string, message: string, retryAfter?: number): void {
+    this.send(conn, { type: 'error', code, message, retryAfter })
+  }
+
+  private sendRaw(conn: Connection, data: string): void {
+    if (conn.ws.readyState !== WS_OPEN) return
+    try {
+      conn.ws.send(data)
+    } catch (error) {
+      // 一條壞掉的連線不能擋住後面所有人
+      console.error('[EventRoom] Failed to send, dropping connection:', error)
+      this.closeConnection(conn, 1011, 'Send failed')
+    }
+  }
+
+  private broadcast(message: ServerMessage, role?: Role): void {
     const data = JSON.stringify(message)
-    for (const ws of this.sessions.values()) {
-      if (ws.readyState === 1) { // 1 = OPEN
-        ws.send(data)
+    for (const conn of [...this.sessions.values()]) {
+      if (!role || conn.role === role) this.sendRaw(conn, data)
+    }
+  }
+
+  // --------------------------------------------------------- Connections
+
+  private closeConnection(conn: Connection, code: number, reason: string): void {
+    this.connections.delete(conn.ws)
+    // 同一個 sessionId 可能已經換成新連線，別把新的刪掉
+    if (conn.sessionId && this.sessions.get(conn.sessionId) === conn) {
+      this.sessions.delete(conn.sessionId)
+    }
+    if (this.connections.size === 0) this.stopTimers()
+
+    try {
+      conn.ws.close(code, reason)
+    } catch {
+      // 已經關掉的連線再關一次會丟錯
+    }
+  }
+
+  private sweepConnections(): void {
+    const now = Date.now()
+    for (const conn of [...this.connections.values()]) {
+      const neverJoined = !conn.sessionId && now - conn.connectedAt >= JOIN_TIMEOUT_MS
+      // 舊版前端從來不送 ping，安靜不代表斷線
+      const wentSilent = conn.hasPinged && now - conn.lastSeenAt > SILENCE_TIMEOUT_MS
+      if (neverJoined || wentSilent) {
+        this.closeConnection(conn, 4000, 'Session expired')
       }
     }
   }
 
-  /**
-   * Broadcast message only to Display clients
-   * This significantly reduces broadcast volume (99%+ reduction for photo messages)
-   */
-  private broadcastToDisplays(message: ServerMessage): void {
-    const data = JSON.stringify(message)
-    for (const [sessionId, ws] of this.sessions) {
-      const meta = this.sessionMetadata.get(sessionId)
-      if (meta?.role === 'display' && ws.readyState === 1) {
-        ws.send(data)
-      }
+  private pruneRateLimits(): void {
+    const now = Date.now()
+    const { photoWindow, danmakuWindow } = DEFAULT_RATE_LIMIT_CONFIG
+    for (const [sessionId, limits] of this.rateLimits) {
+      const inUse =
+        limits.photoUploads.some(t => now - t < photoWindow) ||
+        limits.danmakuSends.some(t => now - t < danmakuWindow)
+      if (!inUse) this.rateLimits.delete(sessionId)
     }
   }
 
-  /**
-   * Start periodic photo sync from Google Drive
-   */
-  private startPhotoSync(): void {
-    // Sync immediately on start
-    this.syncPhotosFromDrive().catch(err => {
-      console.error('[EventRoom] Initial photo sync failed:', err)
+  // -------------------------------------------------------------- Timers
+
+  /** 只在有人連線時才跑，沒人連線的 DO 才能被回收 */
+  private startTimers(): void {
+    if (this.syncTimer !== null) return
+
+    this.markListStale()
+    this.lastEventUpdate = this.eventUpdateSnapshot()
+    this.syncTimer = setInterval(() => this.runSync(), SYNC_INTERVAL_MS)
+    this.housekeepingTimer = setInterval(() => this.runHousekeeping(), HOUSEKEEPING_INTERVAL_MS)
+    this.runSync()
+  }
+
+  private stopTimers(): void {
+    if (this.syncTimer !== null) clearInterval(this.syncTimer)
+    if (this.housekeepingTimer !== null) clearInterval(this.housekeepingTimer)
+    this.syncTimer = null
+    this.housekeepingTimer = null
+  }
+
+  private runHousekeeping(): void {
+    this.sweepConnections()
+    this.pruneRateLimits()
+
+    const snapshot = this.eventUpdateSnapshot()
+    if (snapshot !== this.lastEventUpdate) {
+      this.lastEventUpdate = snapshot
+      this.broadcast({ type: 'event_updated', ...JSON.parse(snapshot), timestamp: Date.now() })
+    }
+  }
+
+  private eventUpdateSnapshot(): string {
+    return JSON.stringify({
+      title: this.event?.title,
+      photoCount: this.photos.length,
+      participantCount: this.sessions.size,
     })
-
-    // Then sync every 10 seconds
-    this.syncInterval = setInterval(() => {
-      this.syncPhotosFromDrive().catch(err => {
-        console.error('[EventRoom] Photo sync failed:', err)
-      })
-    }, 10000) as unknown as number
   }
 
-  /**
-   * Stop periodic photo sync from Google Drive
-   */
-  private stopPhotoSync(): void {
-    if (this.syncInterval !== null) {
-      clearInterval(this.syncInterval)
-      this.syncInterval = null
-      console.log('[EventRoom] Stopped photo sync')
-    }
+  // -------------------------------------------------------------- Photos
+
+  private hasPhoto(driveFileId: string): boolean {
+    return this.photos.some(photo => photo.driveFileId === driveFileId)
   }
 
-  /**
-   * Sync photos from Google Drive folder
-   * Supports pagination to fetch up to 2000 photos
-   */
+  private addPhoto(event: EventRecord, photo: Photo): boolean {
+    if (this.hasPhoto(photo.driveFileId)) return false
+
+    this.photos = sortByUploadTime([...this.photos, photo])
+    this.notifiedAt.set(photo.driveFileId, Date.now())
+    this.broadcast({ type: 'photo_added', photo }, 'display')
+    return true
+  }
+
+  private markListStale(): void {
+    if (Date.now() - this.lastSyncedAt > STALE_LIST_MS) this.photosReady = false
+  }
+
+  private runSync(): void {
+    this.syncPhotosFromDrive().catch(error => {
+      // 列清單失敗就維持現有照片，也不能算進「連續兩次空清單」
+      this.emptyListings = 0
+      console.error('[EventRoom] Photo sync failed:', error)
+    })
+  }
+
   private async syncPhotosFromDrive(): Promise<void> {
-    if (!this.event || !this.event.driveFolderId) {
-      return
+    const event = this.event
+    if (this.syncing || event?.status !== 'active') return
+
+    this.syncing = true
+    try {
+      const listedAt = Date.now()
+      const accessToken = await getSystemAccessToken(this.env)
+      const listing = await listFolderImages(event.driveFolderId, accessToken)
+      this.applyListing(event, listing, listedAt)
+      await this.refreshTitle(event)
+    } finally {
+      this.syncing = false
+    }
+  }
+
+  private applyListing(event: EventRecord, listing: DriveListing, listedAt: number): void {
+    const { photos, added, removed, emptyListings } = diffPhotos({
+      current: this.photos,
+      listing,
+      activityId: event.id,
+      notifiedAt: this.notifiedAt,
+      emptyListings: this.emptyListings,
+      listedAt,
+    })
+    this.photos = photos
+    this.emptyListings = emptyListings
+    for (const [fileId, time] of this.notifiedAt) {
+      if (time <= listedAt - LISTING_LAG_MS) this.notifiedAt.delete(fileId)
     }
 
+    const now = Date.now()
+    const isFirstSync = !this.photosReady
+    this.photosReady = true
+    this.lastSyncedAt = now
+
+    // 第一次同步拿到的都是舊照片，逐張送會被投影頁當成剛上傳的重播一輪
+    if (!isFirstSync) {
+      for (const photo of added) {
+        this.broadcast({ type: 'photo_added', photo }, 'display')
+      }
+    }
+    const confirmedEmpty = photos.length === 0 && emptyListings >= 2
+    if (
+      isFirstSync ||
+      removed.length > 0 ||
+      (confirmedEmpty && emptyListings === 2) ||
+      now - this.lastFullListAt >= FULL_LIST_INTERVAL_MS
+    ) {
+      this.lastFullListAt = now
+      this.broadcast(
+        {
+          type: 'photos_synced',
+          photos,
+          ...(confirmedEmpty ? { confirmedEmpty: true as const } : {}),
+          timestamp: now,
+        },
+        'display'
+      )
+    }
+  }
+
+  // --------------------------------------------------------------- Event
+
+  /** 資料夾名稱就是活動標題。整個房間一分鐘最多問一次 Drive */
+  private async refreshTitle(event: EventRecord): Promise<void> {
+    const now = Date.now()
+    if (now - this.lastTitleCheckAt < TITLE_REFRESH_INTERVAL_MS) return
+    this.lastTitleCheckAt = now
+
     try {
-      // Get system access token using the shared manager
-      // This handles storage in KV and auto-refreshing
-      const systemToken = await getSystemAccessToken(this.env)
-
-      const MAX_PHOTOS = 2000
-      const PAGE_SIZE = 1000 // Google Drive API max page size
-      let pageToken: string | undefined = undefined
-      let allFiles: Array<{
-        id: string
-        name: string
-        thumbnailLink?: string
-        webContentLink?: string
-        webViewLink?: string
-        imageMediaMetadata?: {
-          width?: number
-          height?: number
-        }
-      }> = []
-
-      // Fetch all pages until we hit the limit or run out of photos
-      do {
-        const url =
-          `https://www.googleapis.com/drive/v3/files?` +
-          `q='${this.event.driveFolderId}' in parents and mimeType contains 'image/'` +
-          `&fields=files(id,name,thumbnailLink,webContentLink,webViewLink,imageMediaMetadata),nextPageToken` +
-          `&orderBy=createdTime desc` +
-          `&pageSize=${PAGE_SIZE}` +
-          (pageToken ? `&pageToken=${pageToken}` : '')
-
-        const driveResponse = await fetch(url, {
-          headers: {
-            'Authorization': `Bearer ${systemToken}`,
-          },
-        })
-
-        if (!driveResponse.ok) {
-          console.error('[EventRoom] Drive API error:', await driveResponse.text())
-          return
-        }
-
-        const driveData = await driveResponse.json() as {
-          files: Array<{
-            id: string
-            name: string
-            thumbnailLink?: string
-            webContentLink?: string
-            webViewLink?: string
-            imageMediaMetadata?: {
-              width?: number
-              height?: number
-            }
-          }>
-          nextPageToken?: string
-        }
-
-        allFiles.push(...driveData.files)
-        pageToken = driveData.nextPageToken
-
-        // Safety limit: stop if we've fetched enough photos
-        if (allFiles.length >= MAX_PHOTOS) {
-          console.log(`[EventRoom] Reached photo limit (${MAX_PHOTOS}), stopping pagination`)
-          allFiles = allFiles.slice(0, MAX_PHOTOS)
-          break
-        }
-
-      } while (pageToken)
-
-      console.log(`[EventRoom] Fetched ${allFiles.length} total photos from Drive`)
-
-      // Convert Drive files to Photo objects
-      const newPhotos: Photo[] = []
-
-      for (const file of allFiles) {
-        // Skip if already exists (O(1) lookup using maintained Set)
-        if (this.driveFileIdSet.has(file.id)) {
-          continue
-        }
-
-        // Create Photo object with correct Google Drive URLs
-        // thumbnailLink: Direct thumbnail from Drive API (size=s220 by default)
-        // fullUrl: Use high-res thumbnail link (=s0) for reliable embedding
-        // Note: uc URLs are blocked by CORS/OpaqueResponseBlocking, use thumbnail API instead
-        const fullUrl = file.thumbnailLink
-          ? file.thumbnailLink.replace(/=s\d+$/, '=s0')
-          : `https://drive.google.com/thumbnail?id=${file.id}&sz=s0`
-
-        const photo: Photo = {
-          id: generateULID(),
-          activityId: this.event.id,
-          sessionId: 'system', // System-synced photos
-          driveFileId: file.id,
-          thumbnailUrl: file.thumbnailLink || `https://drive.google.com/thumbnail?id=${file.id}&sz=w400`,
-          fullUrl,
-          uploadedAt: Date.now(),
-          width: file.imageMediaMetadata?.width,
-          height: file.imageMediaMetadata?.height,
-        }
-
-        newPhotos.push(photo)
-        this.photos.push(photo)
-        this.driveFileIdSet.add(file.id) // Maintain O(1) duplicate detection
+      const accessToken = await getSystemAccessToken(this.env)
+      const title = await getFolderName(event.driveFolderId, accessToken)
+      if (title && title !== event.title) {
+        event.title = title
+        await this.persist({ title })
       }
-
-      // Update photo count
-      this.event.photoCount = this.photos.length
-
-      // Broadcast new photos to Display clients
-      if (newPhotos.length > 0) {
-        console.log(`[EventRoom] Synced ${newPhotos.length} new photos from Drive (total: ${this.photos.length})`)
-
-        for (const photo of newPhotos) {
-          // Broadcast to Display clients only (reduces 99%+ broadcast volume)
-          this.broadcastToDisplays({
-            type: 'photo_added',
-            photo,
-          })
-        }
-      }
-
     } catch (error) {
-      console.error('[EventRoom] Error syncing photos from Drive:', error)
+      console.error('[EventRoom] Failed to refresh title:', error)
     }
   }
 
   /**
-   * Auto-restart event from persisted storage or Durable Object name
-   * @param providedDriveFolderId - Optional driveFolderId from request (highest priority)
+   * 從 storage 還原活動。沒存過的活動也能從資料夾 ID 直接開起來。
    */
-  private async autoRestartEvent(providedDriveFolderId?: string | null): Promise<void> {
-    try {
-      // Priority: provided > storage > DO name
-      const storedDriveFolderId = await this.state.storage.get<string>('driveFolderId')
-      let driveFolderId = providedDriveFolderId || storedDriveFolderId || this.state.id.name
+  private async restoreEvent(providedFolderId: string | null): Promise<EventRecord | null> {
+    if (this.event) return this.event
 
-      console.log(`[EventRoom] Attempting auto-restart:`)
-      console.log(`[EventRoom]   - Provided driveFolderId: "${providedDriveFolderId}"`)
-      console.log(`[EventRoom]   - DO id: ${this.state.id.toString()}`)
-      console.log(`[EventRoom]   - DO name: "${this.state.id.name}"`)
-      console.log(`[EventRoom]   - Persisted driveFolderId: "${storedDriveFolderId}"`)
-      console.log(`[EventRoom]   - Using: "${driveFolderId}"`)
+    const stored = await this.state.storage.get<unknown>(STORAGE_KEYS)
+    // 公開 ID 可以任意偽造，解出來的字串會拼進 Drive 查詢，格式不對就不收
+    const folderId = [providedFolderId, stored.get('driveFolderId'), this.state.id.name].find(
+      (id): id is string => typeof id === 'string' && validateDriveFolderId(id)
+    )
+    if (!folderId) return null
 
-      if (!driveFolderId) {
-        console.error('[EventRoom] Cannot auto-restart: no driveFolderId found')
-        return
-      }
+    const id = await toPublicId(folderId, this.env)
+    // 上面等待的時候別的請求可能已經還原好了，不能蓋掉它
+    if (this.event) return this.event
 
-      if (!driveFolderId) {
-        console.error('[EventRoom] Cannot auto-restart: no driveFolderId found in storage or DO name')
-        return
-      }
+    const now = Date.now()
+    const status = stored.get('status') === 'ended' ? 'ended' : 'active'
+    const expiresAt = stored.get('expiresAt') as number | undefined
+    const theme = stored.get('theme')
 
-      console.log(`[EventRoom] Auto-restarting event from driveFolderId: ${driveFolderId}`)
-
-      // Get folder name from Google Drive as title
-      let folderName: string | undefined
-      try {
-        const accessToken = await getSystemAccessToken(this.env)
-        folderName = await getFolderName(driveFolderId, accessToken)
-      } catch (error) {
-        console.error('[EventRoom] Failed to get folder name:', error)
-        // Continue without title if folder name fetch fails
-      }
-
-      // Reinitialize the event with encrypted ID
-      this.event = {
-        id: encryptId(driveFolderId), // Use encrypted ID for public use
-        title: folderName,
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 24 * 60 * 60 * 1000, // 24 hours
-        status: 'active',
-        driveFolderId: driveFolderId,
-        photoCount: 0,
-        participantCount: 0,
-      }
-
-      console.log(`[EventRoom] Event auto-restarted successfully: ${this.event.id}`)
-    } catch (error) {
-      console.error('[EventRoom] Failed to auto-restart event:', error)
+    this.hostToken = (stored.get('hostToken') as string | undefined) ?? null
+    this.event = {
+      id,
+      title: stored.get('title') as string | undefined,
+      createdAt: (stored.get('createdAt') as number | undefined) ?? now,
+      expiresAt:
+        expiresAt && (expiresAt > now || status === 'ended') ? expiresAt : now + EVENT_LIFETIME_MS,
+      status,
+      driveFolderId: folderId,
+      theme: isValidTheme(theme) ? theme : DEFAULT_THEME,
     }
+    return this.event
   }
 
+  private async persist(values: Record<string, unknown>): Promise<void> {
+    const defined = Object.entries(values).filter(([, value]) => value !== undefined)
+    await this.state.storage.put(Object.fromEntries(defined))
+  }
+
+  private toPublicEvent(event: EventRecord): PublicEvent {
+    return {
+      id: event.id,
+      title: event.title,
+      createdAt: event.createdAt,
+      expiresAt: event.expiresAt,
+      status: event.status,
+      photoCount: this.photos.length,
+      participantCount: this.sessions.size,
+      theme: event.theme,
+    }
+  }
+}
+
+function isValidSessionId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= MAX_SESSION_ID_LENGTH
+}
+
+function toDimension(value: unknown): number | undefined {
+  return Number.isInteger(value) && (value as number) > 0 ? (value as number) : undefined
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function errorResponse(error: string, message: string, status: number): Response {
+  return jsonResponse({ error, message }, status)
+}
+
+function eventNotFound(): Response {
+  return errorResponse('EVENT_NOT_FOUND', '找不到活動', 404)
 }

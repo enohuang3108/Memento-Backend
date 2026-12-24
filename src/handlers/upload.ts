@@ -5,8 +5,8 @@
 
 import { uploadToGoogleDriveOAuth } from '../services/googleDriveOAuth'
 import { getSystemAccessToken } from '../services/systemTokenManager'
-import type { Env } from '../types'
-import { decryptId } from '../utils/crypto'
+import type { Env, Event } from '../types'
+import { toFolderId } from '../utils/eventId'
 
 interface UploadResponse {
   driveFileId: string
@@ -14,6 +14,13 @@ interface UploadResponse {
   fullUrl: string
   width?: number
   height?: number
+}
+
+/** message 會原樣顯示給訪客 */
+class UploadError extends Error {
+  constructor(message: string, readonly code = 'upload_failed', readonly status = 400) {
+    super(message)
+  }
 }
 
 /**
@@ -29,32 +36,34 @@ async function parseMultipartFormData(request: Request): Promise<{
 }> {
   const contentType = request.headers.get('Content-Type')
   if (!contentType?.includes('multipart/form-data')) {
-    throw new Error('Content-Type must be multipart/form-data')
+    throw new UploadError('上傳格式不正確')
   }
 
-  const formData = await request.formData()
+  const formData = await request.formData().catch(() => {
+    throw new UploadError('上傳格式不正確')
+  })
 
   const file = formData.get('file') as unknown as File
   const activityId = formData.get('activityId') as string
   const width = formData.get('width')
   const height = formData.get('height')
 
-  if (!file) {
-    throw new Error('File is required')
+  if (!file || typeof file === 'string') {
+    throw new UploadError('沒有收到照片檔案')
   }
 
   if (!activityId) {
-    throw new Error('activityId is required')
+    throw new UploadError('缺少活動代碼')
   }
 
   // Validate file type
   if (!file.type.startsWith('image/')) {
-    throw new Error('Only image files are allowed')
+    throw new UploadError('只能上傳圖片檔')
   }
 
   // Validate file size (max 20MB)
   if (file.size > 20 * 1024 * 1024) {
-    throw new Error('File size must not exceed 20MB')
+    throw new UploadError('檔案大小不可超過 20MB')
   }
 
   return {
@@ -77,30 +86,32 @@ export async function handlePhotoUpload(request: Request, env: Env): Promise<Res
       await parseMultipartFormData(request)
 
     // Decrypt activity ID to get internal Drive Folder ID
-    const internalId = decryptId(activityId)
+    const internalId = await toFolderId(activityId, env)
 
     if (!internalId) {
-      throw new Error('Invalid activity ID')
+      throw new UploadError('活動代碼不正確')
     }
 
     // Get event data from Durable Object to get folderId
     const durableObjectId = env.EVENT_ROOM.idFromName(internalId)
     const stub = env.EVENT_ROOM.get(durableObjectId)
 
+    // DO 可能剛被回收，要帶 driveFolderId 才能重新開起來
+    const folderQuery = `driveFolderId=${encodeURIComponent(internalId)}`
     const eventResponse = await stub.fetch(
-      new Request(`http://internal/`, {
-        method: 'GET',
-      })
+      new Request(`http://internal/?${folderQuery}`, { method: 'GET' })
     )
 
+    if (eventResponse.status === 404) {
+      throw new UploadError('找不到活動', 'EVENT_NOT_FOUND', 404)
+    }
     if (!eventResponse.ok) {
-      throw new Error('Event not found')
+      throw new Error(`EventRoom returned ${eventResponse.status}`)
     }
 
-    const eventData = (await eventResponse.json()) as {
-      event: {
-        driveFolderId: string
-      }
+    const { event } = (await eventResponse.json()) as { event: Event }
+    if (event.status === 'ended') {
+      throw new UploadError('活動已結束，無法再上傳照片', 'EVENT_ENDED', 409)
     }
 
     // Get system access token (auto-refreshes if needed)
@@ -108,12 +119,14 @@ export async function handlePhotoUpload(request: Request, env: Env): Promise<Res
 
     // Upload to Google Drive using system token
     const result = await uploadToGoogleDriveOAuth(
-      { file, fileName, mimeType, folderId: eventData.event.driveFolderId },
+      { file, fileName, mimeType, folderId: internalId },
       accessToken
     )
 
     const response: UploadResponse = {
-      ...result,
+      driveFileId: result.driveFileId,
+      thumbnailUrl: result.thumbnailUrl,
+      fullUrl: result.fullUrl,
       width,
       height,
     }
@@ -121,13 +134,14 @@ export async function handlePhotoUpload(request: Request, env: Env): Promise<Res
     // Notify Durable Object immediately for instant display (reduces 10s delay)
     try {
       await stub.fetch(
-        new Request('http://internal/notify-photo', {
+        new Request(`http://internal/notify-photo?${folderQuery}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             driveFileId: result.driveFileId,
             thumbnailUrl: result.thumbnailUrl,
             fullUrl: result.fullUrl,
+            createdTime: result.createdTime,
             width,
             height,
           }),
@@ -145,13 +159,14 @@ export async function handlePhotoUpload(request: Request, env: Env): Promise<Res
   } catch (error) {
     console.error('Upload error:', error)
 
-    const errorMessage = error instanceof Error ? error.message : 'Upload failed'
-    return new Response(
-      JSON.stringify({ error: 'upload_failed', message: errorMessage }),
-      {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' },
-      }
-    )
+    // 內部錯誤可能帶著 Drive 的原始回應，不能給訪客看
+    const { code, message, status } =
+      error instanceof UploadError
+        ? error
+        : new UploadError('照片上傳失敗，請稍後再試', 'upload_failed', 500)
+    return new Response(JSON.stringify({ error: code, message }), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })
   }
 }
