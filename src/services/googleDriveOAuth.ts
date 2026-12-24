@@ -286,6 +286,26 @@ export function getAuthorizationUrl(
 }
 
 /**
+ * 這個 token 屬於哪個 Google 帳號
+ */
+export async function getAccountEmail(accessToken: string): Promise<string> {
+  const response = await fetch(
+    "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }
+  );
+  if (!response.ok) {
+    throw new Error("Failed to get account info");
+  }
+  const data = (await response.json()) as {
+    user?: { emailAddress?: string };
+  };
+  return data.user?.emailAddress ?? "";
+}
+
+/**
  * Get folder name from Google Drive
  */
 export async function getFolderName(

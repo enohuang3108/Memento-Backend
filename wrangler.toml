@@ -5,6 +5,8 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 CORS_ALLOWED_ORIGINS = "https://memento.oddlab.cc,http://localhost:3000"
+# 只有這個 Google 帳號能更新系統授權；各環境的 vars 不會繼承，要分開寫
+SYSTEM_GOOGLE_EMAIL = "oddlabcc@gmail.com"
 
 # KV Namespaces for system tokens
 [[kv_namespaces]]
@@ -26,13 +28,13 @@ new_sqlite_classes = ["EventRoom"]
 # Development environment (local testing)
 [env.dev]
 name = "memento-api-dev"
-vars = { CORS_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000" }
+vars = { CORS_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000", SYSTEM_GOOGLE_EMAIL = "oddlabcc@gmail.com" }
 
 # Beta environment
 [env.beta]
 name = "memento-api-beta"
 # 第二個是 Vercel 上 feat/event-themes 分支的預覽版
-vars = { CORS_ALLOWED_ORIGINS = "https://beta.memento.oddlab.cc,https://memento-frontend-git-feat-event-themes-enohuang3108s-projects.vercel.app,http://localhost:3000" }
+vars = { CORS_ALLOWED_ORIGINS = "https://beta.memento.oddlab.cc,https://memento-frontend-git-feat-event-themes-enohuang3108s-projects.vercel.app,http://localhost:3000", SYSTEM_GOOGLE_EMAIL = "oddlabcc@gmail.com" }
 routes = [{ pattern = "beta.memento-api.oddlab.cc", custom_domain = true }]
 
 # KV Namespaces for beta
@@ -49,7 +51,7 @@ script_name = "memento-api-beta"
 # Production environment
 [env.production]
 name = "memento-api"
-vars = { CORS_ALLOWED_ORIGINS = "https://memento.oddlab.cc" }
+vars = { CORS_ALLOWED_ORIGINS = "https://memento.oddlab.cc", SYSTEM_GOOGLE_EMAIL = "oddlabcc@gmail.com" }
 routes = [{ pattern = "memento-api.oddlab.cc", custom_domain = true }]
 
 # KV Namespaces for production

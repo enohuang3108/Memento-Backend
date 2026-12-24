@@ -121,6 +121,8 @@ export interface Env {
   // Google OAuth 2.0 credentials
   GOOGLE_CLIENT_ID: string
   GOOGLE_CLIENT_SECRET: string
+  /** 只有這個 Google 帳號能更新系統授權 */
+  SYSTEM_GOOGLE_EMAIL?: string
 
   /** 加密活動網址用（見 utils/eventId.ts）。換掉它，用它產生過的活動網址全部失效 */
   EVENT_ID_KEY?: string

@@ -6,8 +6,28 @@
  */
 
 import type { Env } from '../types'
+import { generateHostToken, tokensMatch } from '../utils/hostToken'
 import { escapeHtml } from '../utils/html'
-import { exchangeCodeForTokens, getAuthorizationUrl } from '../services/googleDriveOAuth'
+import {
+  exchangeCodeForTokens,
+  getAccountEmail,
+  getAuthorizationUrl,
+} from '../services/googleDriveOAuth'
+
+const STATE_COOKIE = 'memento_oauth_state'
+const STATE_LIFETIME_SECONDS = 10 * 60
+
+/** 一次性驗證碼：確認回來的人就是剛才開始授權的那個瀏覽器，別人給的連結用不了 */
+function stateCookie(url: URL, value: string, maxAge: number): string {
+  // 本機是 http，加了 Secure 瀏覽器不會存
+  const secure = url.protocol === 'https:' ? '; Secure' : ''
+  return `${STATE_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/admin/auth/google; Max-Age=${maxAge}${secure}`
+}
+
+function readStateCookie(request: Request): string | null {
+  const cookies = request.headers.get('Cookie') ?? ''
+  return cookies.match(new RegExp(`(?:^|;\\s*)${STATE_COOKIE}=([^;]+)`))?.[1] ?? null
+}
 
 /**
  * Initiate system-level OAuth flow (Admin only)
@@ -15,19 +35,44 @@ import { exchangeCodeForTokens, getAuthorizationUrl } from '../services/googleDr
  */
 export async function initiateSystemAuth(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url)
-  const redirectUri = `${url.origin}/admin/auth/google/callback`
+  const state = generateHostToken()
 
-  // Generate authorization URL
-  const authUrl = getAuthorizationUrl(
-    env.GOOGLE_CLIENT_ID,
-    redirectUri,
-    'system-auth' // Use special state for system auth
-  )
-
-  return new Response(JSON.stringify({ authUrl }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: getAuthorizationUrl(
+        env.GOOGLE_CLIENT_ID,
+        `${url.origin}/admin/auth/google/callback`,
+        state
+      ),
+      'Set-Cookie': stateCookie(url, state, STATE_LIFETIME_SECONDS),
+      'Cache-Control': 'no-store',
+    },
   })
+}
+
+/** 拒絕授權，現有的授權不受影響。驗證碼用過就作廢 */
+function rejectAuth(url: URL, status: number, reason: string): Response {
+  return new Response(
+    `
+      <!DOCTYPE html>
+      <html lang="zh-Hant">
+        <head><title>授權沒有變更</title><meta charset="utf-8"></head>
+        <body style="font-family: system-ui; max-width: 600px; margin: 100px auto; padding: 20px; text-align: center;">
+          <h1>授權沒有變更</h1>
+          <p>${escapeHtml(reason)}</p>
+          <p><a href="/admin/auth/google">重新授權</a></p>
+        </body>
+      </html>
+      `,
+    {
+      status,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': stateCookie(url, '', 0),
+      },
+    }
+  )
 }
 
 /**
@@ -63,6 +108,12 @@ export async function handleSystemAuthCallback(request: Request, env: Env): Prom
     })
   }
 
+  const state = url.searchParams.get('state')
+  const expectedState = readStateCookie(request)
+  if (!state || !expectedState || !(await tokensMatch(state, expectedState))) {
+    return rejectAuth(url, 400, '這個授權連結已經過期，或不是從這個瀏覽器開始的。')
+  }
+
   try {
     // Exchange code for tokens
     const redirectUri = `${url.origin}/admin/auth/google/callback`
@@ -70,6 +121,20 @@ export async function handleSystemAuthCallback(request: Request, env: Env): Prom
       clientId: env.GOOGLE_CLIENT_ID,
       clientSecret: env.GOOGLE_CLIENT_SECRET,
     })
+
+    // 這個網址任何人都打得開。登入的不是系統帳號就不能存，不然所有活動的照片都會改用他的授權
+    const systemEmail = env.SYSTEM_GOOGLE_EMAIL?.trim().toLowerCase()
+    if (!systemEmail) {
+      return rejectAuth(url, 500, '後端沒有設定 SYSTEM_GOOGLE_EMAIL，無法確認這是不是系統帳號。')
+    }
+    const accountEmail = await getAccountEmail(tokens.accessToken)
+    if (accountEmail.trim().toLowerCase() !== systemEmail) {
+      console.warn('[systemAuth] Rejected authorization from a non-system account')
+      return rejectAuth(url, 403, '你登入的 Google 帳號不是 Memento 的系統帳號。')
+    }
+    if (!tokens.refreshToken) {
+      return rejectAuth(url, 502, 'Google 沒有給長期授權，請重新授權一次。')
+    }
 
     // Store tokens in KV (if available) or return them for manual storage
     const tokenData = {
@@ -194,7 +259,13 @@ npx wrangler secret put SYSTEM_GOOGLE_ACCESS_TOKEN
         </body>
       </html>
       `,
-      { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Set-Cookie': stateCookie(url, '', 0),
+        },
+      }
     )
   } catch (error) {
     console.error('System OAuth callback error:', error)
